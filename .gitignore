@@ -1,0 +1,14 @@
+.gradle/
+.kotlin/
+.idea/
+*.iml
+build/
+captures/
+local.properties
+*.jks
+*.keystore
+.env
+# Never check in live credentials or local diagnostic bundles.
+diagnostics/
+*.log
+*.zip
