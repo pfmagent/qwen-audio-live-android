@@ -94,6 +94,11 @@ class AoqMedia(
         }
         val eng = AoqClientEngine.createEngine(Platform.context, createConfig, listener)
         engine = eng
+        if (closed.get()) {
+            // close() raced the engine creation; never leave a captured microphone behind.
+            runCatching { AoqClientEngine.destroy() }
+            return
+        }
         val codec = if (cfg.aoqCodec == "pcm") AoqClientEngine.AoqEncoderType.AoqEncoderTypeAudioPCM else AoqClientEngine.AoqEncoderType.AoqEncoderTypeAudioOpus
         val enc = AoqClientEngine.AoqAudioCodecConfig().apply {
             trackType = AoqClientEngine.AoqTrackType.AoqTrackTypeAudio
@@ -136,6 +141,7 @@ class AoqMedia(
             subscribeTracks = listOf(track(AoqClientEngine.AoqTrackType.AoqTrackTypeAudio), track(AoqClientEngine.AoqTrackType.AoqTrackTypeData))
         }
         Diag.info("aoq", "aoq.connect", "开始连接 AOQ Relay（${connectConfig.relayEndpoints.size} 个地址，上行 ${cfg.aoqUplinkRate}Hz / 下行 ${cfg.aoqDownlinkRate}Hz，编码 ${cfg.aoqCodec}）", trace = trace, conn = conn)
+        if (closed.get()) return
         checkCode("connect", eng.connect(connectConfig))
     }
 

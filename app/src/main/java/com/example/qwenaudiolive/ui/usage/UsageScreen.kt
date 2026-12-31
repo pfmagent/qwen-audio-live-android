@@ -72,9 +72,11 @@ fun UsageScreen(graph: AppGraph, live: LiveUiState, onOpenLive: () -> Unit) {
     val filteredRecords = remember(records, period, today) {
         UsageStats.filter(records, period, Instant.now(), ZoneId.systemDefault()).sortedByDescending { it.endedAt }
     }
-    val livePricing = remember(live.region, config) { Pricing.snapshot(config, live.region) }
-    val liveSessionCost = Pricing.sessionCost(live.usage.activeSeconds, live.usage.pausedSeconds, livePricing)
-    val liveBackendCost = Pricing.backendCost(live.backendUsage, livePricing)
+    // Use the price snapshot captured at session start (same source as the ledger record), so
+    // editing settings mid-session or after closing never changes the displayed estimate.
+    val livePricing = remember(live.sessionPricing, live.region, config) { live.sessionPricing ?: Pricing.snapshot(config, live.region) }
+    val liveSessionCost = if (live.isDemo) 0.0 else Pricing.sessionCost(live.usage.activeSeconds, live.usage.pausedSeconds, livePricing)
+    val liveBackendCost = if (live.isDemo) 0.0 else Pricing.backendCost(live.backendUsage, livePricing)
 
     Box(Modifier.fillMaxSize().background(Theme.Surface.grouped).statusBarsPadding()) {
         LazyColumn(
@@ -101,8 +103,12 @@ fun UsageScreen(graph: AppGraph, live: LiveUiState, onOpenLive: () -> Unit) {
                             }
                             Spacer(Modifier.height(8.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                LiveFigure("会话估算", Pricing.money(liveSessionCost), Modifier.weight(1f))
-                                LiveFigure("后台 Token", Pricing.tokens(live.backendUsage.totalTokens) + if (live.backendUsage.totalTokens > 0) "（${Pricing.money(liveBackendCost)}）" else "", Modifier.weight(1f))
+                                LiveFigure("会话估算", if (live.isDemo) "不计费" else Pricing.money(liveSessionCost), Modifier.weight(1f))
+                                LiveFigure("后台 Token", Pricing.tokens(live.backendUsage.totalTokens) + when {
+                                    live.backendUsage.totalTokens <= 0 -> ""
+                                    live.isDemo -> "（模拟）"
+                                    else -> "（${Pricing.money(liveBackendCost)}）"
+                                }, Modifier.weight(1f))
                             }
                             T(
                                 "上下文 ${live.contextRatio?.let { "${(it * 100).toInt()}%" } ?: "—"} · 首包 ${live.firstOutputLatencyMs?.let { "${it}ms" } ?: "—"} · 配置 ${live.configLatencyMs?.let { "${it}ms" } ?: "—"} · ${live.transport.label}",

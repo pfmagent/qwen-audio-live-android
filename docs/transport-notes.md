@@ -31,7 +31,8 @@ Authorization: Bearer <API_KEY>
 - 已实现：`WsAudio.kt`、`CallAudioFocus.kt`。
 - 已验证（2026-12-31 真实服务，详见 `docs/live-verification.md`）：
   - 单测：配置/编解码；`ControlSocket` 对 MockWebServer 的真实 WS 握手/收发/401/坏 JSON；Demo 流程（不经过 WsAudio）。
-  - 真联调（北京 `qwen-audio-4-live` beta）：建连/首配/`session.updated`；真实语音（debug PCM 回放）→ 输入/输出字幕与 24k 音频实际播放；服务端全零占位音频过滤（RMS < 0.003 不入队、不计首包）；静音/恢复 0.03s 回执并停/启 `append`；待机 10s → `paused` → 语音 ~1.6s `resumed`；Client 委派（thinking×3 + commentary 播报）；Responses 自动委派 + `calculate` 后台函数（未发 `response.create`）；`session.close` → 最终 usage、后台 Token、本地账本与费用。
+  - 真联调（北京 `qwen-audio-4-live` beta）：建连/首配/`session.updated`；真实语音（debug PCM 回放）→ 输入/输出字幕与 24k 音频实际播放；服务端全零占位音频过滤（RMS < 0.003 不入队、不计首包）；静音/恢复 0.03s 回执并停/启 `append`；待机 10s → `paused` → 语音 ~1.6s `resumed`；Client 委派（thinking×3 + commentary 播报）；Responses 自动委派 + `calculate` 后台函数（未发 `response.create`）；实验室独立后台任务（`response.item.create` + `response.create` → 后台自动调用 `calculate` → 单张“独立后台任务”卡片完成；修复前拆成两张卡/永久进行中）；`session.close` → 最终 usage、后台 Token、本地账本与费用。
+  - 会话中切换音色：真实服务拒绝 voice-only `session.update`（`invalid_value, param=session.voice`），App 改为保存为下次连接音色；重新连接后 `session.updated` 回显新音色（实测 `yunshu`）。
 - 未验证/限制：真实麦克风与真实设备上的 AEC/回声（模拟器 `-no-audio` 用 debug PCM 回放与合成静音帧）；`session.output_audio.interrupted` 真实触发；`-no-audio` 模拟器上 `AudioRecord` 初始化失败后回退静音帧是预期行为，日志有 `audio.mic_fallback` / `audio.silence_clock`。
 
 ## 3. WebRTC
@@ -51,12 +52,12 @@ Authorization: Bearer <API_KEY>
 
 已验证（2026-12-31，详见 `docs/live-verification.md`）：
 - 仪器测试 `TransportInstrumentationTest.webRtcOfferContainsRequiredMlLinesAndIceCandidates` 在 x86_64 模拟器上真实初始化 WebRTC、生成 Offer，断言 audio/video/application 与 ICE candidate 存在（通过）。
-- 真实服务（北京，x86_64 模拟器，默认无 STUN）：Offer（host candidates=4）→ 控制 WS 发送 → `session.updated.session.transport.sdp` 返回 Answer → 仅从控制 WS 应用 Answer → `PeerConnection CONNECTED`；本地 `oai-events` 与服务器发起的 `txt` DataChannel 均 OPEN 并完成绑定；收到远端音频轨道；关闭后正常释放并收到最终 usage。
-- 修复记录：实测服务器会额外打开 `txt` DataChannel，已改为绑定任意 DataChannel（与 `oai-events` 一样去重）；`session.closed` 仍只信控制 WS。
+- 真实服务（北京，x86_64 模拟器，默认无 STUN）：Offer（host candidates=4）→ 控制 WS 发送 → `session.updated.session.transport.sdp` 返回 Answer → 仅从控制 WS 应用 Answer → `PeerConnection CONNECTED`；本地 `oai-events` 与服务器发起的 `txt` DataChannel 均 OPEN 并完成绑定；收到远端音频轨道；关闭后正常释放并收到最终 usage。修复后二次联调（新音色 yunshu 首配）于 17:26 通过，就绪 1788 ms，关闭 16.0s 落账 ¥0.0480。
+- 修复记录：实测服务器会额外打开 `txt` DataChannel，已改为绑定任意 DataChannel（与 `oai-events` 一样去重）；`session.closed` 仍只信控制 WS。修复后 `prepare` 在 ICE gathering 15 秒未完成时直接抛错（不再发送不完整 Offer）；`close()` 会唤醒挂起的 gathering 等待；就绪后 PeerConnection FAILED/CLOSED 或 DISCONNECTED 超过 10 秒会调用错误回调结束会话；仅支持 `stun:` 服务器（校验拒绝 `turn:`，TURN 认证未实现）。
 
 **未验证/风险**：
-- **RTP 上的真实语音内容未验证**：本次模拟器以 `-no-audio` 启动，没有可用采集设备；信令、ICE、连接、DataChannel、远端音轨与关闭均已验证，但未通过 RTP 发送语音并确认识别/播报。需真实手机或带音频模拟器补测。
-- ICE 连通性在运营商 NAT 下可能需 STUN/TURN（文档示例仅 host candidates）；STUN 可在“配置 → 高级”填写。
+- **RTP 上的真实语音内容未验证**：模拟器以 `-no-audio` 启动，没有可用采集设备；信令、ICE、连接、DataChannel、远端音轨与关闭均已验证，但未通过 RTP 发送语音并确认识别/播报。需真实手机或带音频模拟器补测。
+- ICE 连通性在运营商 NAT 下可能需 STUN（文档示例仅 host candidates）；STUN 可在“配置 → 高级”填写。
 - 远端音频由 ADM 播放；`output_audio.interrupted` 在 RTC 路径仅记日志，由远端停止 RTP 控制。
 - 未实现 `getStats` 汇总（仅记录连接状态与远端音轨）；用量明细的“网络字节”在 RTC 下只含控制 WebSocket，页面已注明口径。
 - WebRTC 需要麦克风权限；无权限时无法使用（WebSocket 可回退静音帧，RTC/AOQ 不行）。

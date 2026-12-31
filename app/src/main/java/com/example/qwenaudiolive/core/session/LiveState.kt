@@ -117,6 +117,10 @@ data class LiveUiState(
     val outputLevel: Float = 0f,
     val audioStats: AudioStats = AudioStats(),
     val historyContext: List<com.example.qwenaudiolive.core.protocol.HistoryMessage> = emptyList(),
+    /** Session-start snapshot of declared front tools; quick prompts must not follow later settings edits. */
+    val frontTools: Set<String> = emptySet(),
+    /** Price snapshot fixed at session start so live estimates always match the eventual ledger record. */
+    val sessionPricing: com.example.qwenaudiolive.data.PriceSnapshot? = null,
     val segments: List<TranscriptSegment> = emptyList(),
     val delegations: List<DelegationTaskView> = emptyList(),
     val backendTasks: List<BackendTaskView> = emptyList(),

@@ -47,6 +47,8 @@ class ToolRouter(
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val trace: String? = null,
     private val allowedBackendTools: () -> Set<String> = { emptySet() },
+    /** Declared front tools; null keeps the router permissive (used by unit tests). */
+    private val allowedFrontTools: () -> Set<String>? = { null },
     private val workDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Default,
 ) {
     private val scope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
@@ -65,6 +67,8 @@ class ToolRouter(
         var failed = false
         var pendingOutputs = 0
         var continuationSent = false
+        /** Calls for which this app actually answered with function_call_output. */
+        var executableCalls = 0
     }
 
     private data class CallItem(val name: String, val args: JsonValue?)
@@ -105,7 +109,8 @@ class ToolRouter(
         Diag.info("tool", "tool.front.received", "前台函数调用：$name", trace = trace, durMs = null, ids = mapOf("call_id" to callId), data = JsonValue.of("name" to name, "arguments_chars" to rawArgs.length))
         scope.launch(workDispatcher) {
             val startedNs = System.nanoTime()
-            val output = if (DemoTools.spec(name)?.front != true) {
+            val declared = allowedFrontTools().let { it == null || name in it }
+            val output = if (!declared || DemoTools.spec(name)?.front != true) {
                 JsonValue.of("error" to "未声明或不可用的前台函数：$name", "code" to "unknown_tool")
             } else {
                 DemoTools.execute(name, parsed, toolContext())
@@ -141,7 +146,10 @@ class ToolRouter(
         if (responseId in failedResponses) return
         val auto = !outer["delegation_id"]?.string.isNullOrBlank()
         val needsContinuation = !auto && proactiveActive
-        val batch = batches.computeIfAbsent(responseId) { Batch(it, needsContinuation) }
+        val batch = batches.computeIfAbsent(responseId) {
+            if (batches.size >= 200) batches.keys.firstOrNull()?.let { old -> batches.remove(old) }
+            Batch(responseId, needsContinuation)
+        }
         when (type) {
             "response.output_item.done" -> {
                 inner["item"]?.let { collectCall(batch, it, outer) }
@@ -173,10 +181,13 @@ class ToolRouter(
     }
 
     private fun responseId(outer: JsonValue, inner: JsonValue): String {
+        // Prefer the outer delegation/response.create id: it is stable across every inner event
+        // (output_item.done often has no response.id, while completed carries a new one per round).
+        outer["delegation_id"]?.string?.takeIf { it.isNotBlank() }?.let { return it }
         val response = inner["response"]
         response?.get("id")?.string?.takeIf { it.isNotBlank() }?.let { return it }
-        inner["response_id"]?.string?.takeIf { it.isNotBlank() }?.let { return it }
-        outer["delegation_id"]?.string?.takeIf { it.isNotBlank() }?.let { return it }
+        val rid = inner["response_id"]?.string?.takeIf { it.isNotBlank() }
+        if (rid != null) return rid
         outer["client_event_id"]?.string?.takeIf { it.isNotBlank() }?.let { return it }
         return "anon_${outer["event_id"]?.string ?: "doc"}"
     }
@@ -206,7 +217,7 @@ class ToolRouter(
         val startedAt = clock()
         publish(ToolCallView(callId, name, summarizeArgs(rawArgs), "backend", ToolCallStatus.RUNNING, startedAt = startedAt))
         Diag.info("tool", "tool.backend.received", "后台函数调用：$name", trace = trace, ids = mapOf("call_id" to callId, "response_id" to batch.responseId), data = JsonValue.of("name" to name, "allowed" to allowed))
-        synchronized(batch) { batch.pendingOutputs++ }
+        synchronized(batch) { batch.pendingOutputs++; batch.executableCalls++ }
         scope.launch(workDispatcher) {
             val startedNs = System.nanoTime()
             val output = if (!allowed) {
@@ -237,6 +248,10 @@ class ToolRouter(
         synchronized(batch) {
             if (closed || batch.failed || !batch.completed || batch.continuationSent) return
             if (!batch.needsContinuation) return
+            // Only continue when this app actually submitted at least one function result;
+            // a plain text round (or one with only request_user_input) must never trigger a
+            // duplicate response.create.
+            if (batch.executableCalls <= 0) return
             if (batch.pendingOutputs > 0) return
             batch.continuationSent = true
         }

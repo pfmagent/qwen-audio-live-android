@@ -21,7 +21,9 @@ object DiagnosticsExport {
     data class Built(val file: File, val entries: List<LogEntry>, val summary: String)
 
     fun meta(context: Context, graph: AppGraph): DiagMeta {
-        val crash = runCatching { File(File(context.filesDir, "diagnostics"), "last-crash.txt").takeIf { it.isFile }?.readText() }.getOrNull()
+        val crash = com.example.qwenaudiolive.support.CrashLog.current() ?: runCatching {
+            File(File(context.filesDir, "diagnostics"), "last-crash.txt").takeIf { it.isFile }?.readText()
+        }.getOrNull()
         val lastUsage = graph.usage.snapshot().lastOrNull()
         return DiagMeta(
             appVersion = Platform.versionString,
@@ -74,8 +76,9 @@ object DiagnosticsExport {
     }
 
     fun adbHint(): String =
-        "调试构建可在电脑上取日志：\n" +
-            "adb logcat -s QwenLive.*\n" +
+        "调试构建可在电脑上取日志（logcat -s 不支持通配符，用过滤代替）：\n" +
+            "adb logcat -d | grep -E \"QwenLive\\.\"        # Git Bash\n" +
+            "adb logcat -d | Select-String \"QwenLive\\.\"   # PowerShell\n" +
             "adb shell run-as com.example.qwenaudiolive cat files/diagnostics/events.jsonl\n" +
             "或在本页导出诊断包后交给 AI 分析。"
 }

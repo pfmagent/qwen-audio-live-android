@@ -4,6 +4,7 @@ package com.example.qwenaudiolive.ui.live
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.LinearEasing
@@ -97,9 +98,20 @@ fun LiveScreen(
     val config by graph.settings.config.collectAsState()
     val apiKey by graph.settings.apiKey.collectAsState()
     var waitingPermission by remember { mutableStateOf(false) }
+    var pendingMicGranted by remember { mutableStateOf(true) }
+    val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        // Notifications are optional for the call itself; connect regardless of the answer.
+        graph.live.connect(pendingMicGranted)
+    }
+    fun connectWithOptionalNotifications(micGranted: Boolean) {
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            pendingMicGranted = micGranted
+            runCatching { notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }.onFailure { graph.live.connect(micGranted) }
+        } else graph.live.connect(micGranted)
+    }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         waitingPermission = false
-        graph.live.connect(granted)
+        connectWithOptionalNotifications(granted)
     }
     fun beginConnect() {
         if (config.transport == TransportKind.DEMO) {
@@ -107,16 +119,14 @@ fun LiveScreen(
             return
         }
         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (granted) graph.live.connect(true) else {
+        if (granted) connectWithOptionalNotifications(true) else {
             waitingPermission = true
             permission.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
     // Foreground service keeps real transports alive with the screen off (demo has no microphone).
     LaunchedEffect(state.phase, state.transport) {
-        val active = state.phase == LivePhase.CONNECTING || state.phase == LivePhase.CONFIGURING ||
-            state.phase == LivePhase.NEGOTIATING || state.phase == LivePhase.LIVE || state.phase == LivePhase.PAUSED
-        if (active && state.transport != TransportKind.DEMO) LiveCallService.start(context) else LiveCallService.stop(context)
+        if (state.active && state.transport != TransportKind.DEMO) LiveCallService.start(context) else LiveCallService.stop(context)
     }
     var input by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
@@ -125,7 +135,7 @@ fun LiveScreen(
         state.toolCalls.isNotEmpty() || state.marks.isNotEmpty()
     val landing = !state.active && !hasFeed && state.phase != LivePhase.CLOSING
 
-    Column(Modifier.fillMaxSize().background(Theme.Surface.background).statusBarsPadding()) {
+    Column(Modifier.fillMaxSize().background(Theme.Surface.background).statusBarsPadding().imePadding()) {
         TopBar(
             title = "Qwen Audio Live",
             subtitle = when {
@@ -231,7 +241,7 @@ fun LiveScreen(
                     Spacer(Modifier.height(8.dp))
                 }
                 if (state.canText && (state.isDemo || state.segments.isNotEmpty())) {
-                    val prompts = quickPrompts(state, config)
+                    val prompts = quickPrompts(state)
                     if (prompts.isNotEmpty()) {
                         HorizontalChips(prompts.map { it }, onPick = { text ->
                             graph.live.sendText(text)
@@ -411,10 +421,8 @@ private fun Landing(
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedMini("查看日志与诊断", Icons.Rounded.BugReport) { onOpenLogs(null) }
             OutlinedMini("离线演示", Icons.Rounded.Science) {
-                if (graph.settings.config.value.transport != TransportKind.DEMO) {
-                    graph.settings.update { it.copy(transport = TransportKind.DEMO) }
-                }
-                graph.live.connect(true)
+                // One-off demo session: do not overwrite the saved real transport.
+                graph.live.connectDemo()
             }
         }
         Spacer(Modifier.height(6.dp))
@@ -742,9 +750,11 @@ private fun VoiceOrb(state: LiveUiState, size: androidx.compose.ui.unit.Dp, idle
     }
 }
 
-private fun quickPrompts(state: LiveUiState, config: com.example.qwenaudiolive.core.protocol.AppConfig): List<String> {
+private fun quickPrompts(state: LiveUiState): List<String> {
     val list = ArrayList<String>()
-    when (config.delegation) {
+    // Use the session-start snapshots (state.delegation / state.frontTools) rather than the
+    // latest settings draft, which only applies to the next connection.
+    when (state.delegation) {
         DelegationMode.CLIENT -> {
             list.add("帮我查一下黑色折叠伞的库存")
             if (state.delegations.isNotEmpty()) {
@@ -759,10 +769,10 @@ private fun quickPrompts(state: LiveUiState, config: com.example.qwenaudiolive.c
             list.add("你好，介绍一下你自己")
         }
         DelegationMode.NONE -> {
-            if (config.frontTools.contains("get_current_time")) list.add("现在几点了？")
-            if (config.frontTools.contains("get_device_info")) list.add("我的手机型号是什么？")
-            if (config.frontTools.contains("lookup_stock")) list.add("查一下黑色折叠伞的库存")
-            if (config.frontTools.contains("calculate")) list.add("计算 128×37")
+            if (state.frontTools.contains("get_current_time")) list.add("现在几点了？")
+            if (state.frontTools.contains("get_device_info")) list.add("我的手机型号是什么？")
+            if (state.frontTools.contains("lookup_stock")) list.add("查一下黑色折叠伞的库存")
+            if (state.frontTools.contains("calculate")) list.add("计算 128×37")
             list.add("你好")
         }
     }

@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+
 package com.example.qwenaudiolive.ui
 
 import androidx.activity.compose.BackHandler
@@ -18,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -83,7 +86,10 @@ fun AppRoot(graph: AppGraph) {
                     Tab.SETTINGS -> SettingsScreen(graph, live, onOpenConfig = { configOpen = true }, onOpenLogs = { openLogs(null) })
                 }
             }
-            BottomNav(tab, liveActive = live.active, usageCount = usage.size, onPick = { tab = it })
+            // When the soft keyboard is open, hide the bottom tabs so the chat input sits right
+            // above the IME instead of being pushed off screen.
+            val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+            if (!imeVisible) BottomNav(tab, liveActive = live.active, usageCount = usage.size, onPick = { tab = it })
         }
     }
 

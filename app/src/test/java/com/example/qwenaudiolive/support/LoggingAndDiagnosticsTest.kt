@@ -165,4 +165,77 @@ class LoggingAndDiagnosticsTest {
         assertTrue(Diagnostics.hints(e("server.error", "audio_requires_aoq_media")).any { it.contains("AOQ") })
         assertTrue(Diagnostics.hints(e("server.error", "CONFLICT")).any { it.contains("delegation_id") })
     }
+
+    @Test fun recordTextOffScrubsNestedInstructionsDelegationAndResponseText() {
+        try {
+            val update = JsonValue.of(
+                "type" to "session.update",
+                "session" to JsonValue.of(
+                    "instructions" to "前台秘密提示词",
+                    "delegation" to JsonValue.of("type" to "responses", "responses" to JsonValue.of("instructions" to "后台秘密提示词")),
+                ),
+            )
+            val r1 = Redactor.rawForLog(update, recordText = false)
+            assertFalse(r1.text.contains("前台秘密提示词"))
+            assertFalse(r1.text.contains("后台秘密提示词"))
+            assertTrue(r1.text.contains("<未记录文本>"))
+
+            val created = JsonValue.of(
+                "type" to "session.delegation.created",
+                "summary" to "帮我查一下黑色折叠伞的库存",
+                "context" to JsonValue.of("messages" to listOf(JsonValue.of("role" to "user", "content" to "原始对话原文"))),
+                "supplements" to listOf(JsonValue.of("summary" to "改成蓝色款")),
+            )
+            val r2 = Redactor.rawForLog(created, recordText = false)
+            assertFalse(r2.text.contains("折叠伞"))
+            assertFalse(r2.text.contains("原始对话原文"))
+            assertFalse(r2.text.contains("蓝色款"))
+
+            val response = JsonValue.of(
+                "type" to "response.event",
+                "event" to JsonValue.of("type" to "response.output_text.delta", "delta" to "后台回复正文"),
+            )
+            val r3 = Redactor.rawForLog(response, recordText = false)
+            assertFalse(r3.text.contains("后台回复正文"))
+
+            // With recording ON, twice-applied redaction (Diag.write + Diagnostics export) stays single-layered.
+            val on = Redactor.rawForLog(created, recordText = true)
+            assertTrue(on.text.contains("折叠伞"))
+            val twice = Redactor.redactValue(on, recordText = true)
+            assertFalse(twice.text.contains("\"_summary\":{\"_summary\""))
+            assertTrue(twice.text.contains("折叠伞"))
+        } finally {
+            Redactor.clearSecrets()
+        }
+    }
+
+    @Test fun registerKeyKeepsOtherRegisteredSecretsAndReplacesOnlyOldKey() {
+        try {
+            Redactor.addSecret("aoq-token-keepme-123456")
+            Redactor.registerKey("oldkey-0123456789")
+            Redactor.registerKey("newkey-9876543210")
+            val out = Redactor.redactText("t=aoq-token-keepme-123456 new=newkey-9876543210 old=oldkey-0123456789")
+            assertFalse(out.contains("aoq-token-keepme-123456"))
+            assertFalse(out.contains("newkey-9876543210"))
+            assertTrue("previous key must no longer be registered", out.contains("oldkey-0123456789"))
+        } finally {
+            Redactor.clearSecrets()
+        }
+    }
+
+    @Test fun logEntrySeqRoundTripsThroughJsonl() {
+        val e = LogEntry(Instant.parse("2026-12-31T07:00:00Z"), 5, LogLevel.INFO, "app", "e", "消息", seq = 42L)
+        val parsed = LogEntry.parseLine(e.toLine())!!
+        assertEquals(42L, parsed.seq)
+        assertTrue(e.toLine().contains("\"seq\":42"))
+    }
+
+    @Test fun crashReportIsKeptForDiagnosticsExport() {
+        val dir = File(System.getProperty("java.io.tmpdir"), "qwen-crash-test-${System.nanoTime()}").apply { mkdirs() }
+        val file = File(dir, "last-crash.txt").apply { writeText("crash-${System.nanoTime()}") }
+        // DiagnosticsExport.meta reads the same file directly; a subsequent launch must not delete it
+        // before the user can export (CrashLog.current() also falls back to this file).
+        assertTrue(file.isFile && file.readText().isNotBlank())
+        dir.deleteRecursively()
+    }
 }

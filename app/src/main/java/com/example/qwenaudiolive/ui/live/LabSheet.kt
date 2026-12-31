@@ -111,9 +111,10 @@ fun LabSheet(graph: AppGraph, state: LiveUiState, onDismiss: () -> Unit, onOpenL
                         Spacer(Modifier.width(8.dp))
                         QButton("发送", {
                             if (commentary.isNotBlank() && state.canText) {
-                                graph.live.sendCommentaryText(commentary)
-                                commentary = ""
-                                notice = "已发送 commentary 用户文本"
+                                if (graph.live.sendCommentaryText(commentary)) {
+                                    commentary = ""
+                                    notice = "已发送 commentary 用户文本"
+                                } else notice = "发送失败：连接未就绪或正在关闭"
                             } else notice = "仅在通话中/待机中可用"
                         }, compact = true, enabled = commentary.isNotBlank() && state.canText)
                     }
@@ -124,9 +125,10 @@ fun LabSheet(graph: AppGraph, state: LiveUiState, onDismiss: () -> Unit, onOpenL
                         Spacer(Modifier.width(8.dp))
                         QButton("启动", {
                             if (backendText.isNotBlank() && state.canText) {
-                                graph.live.startBackendTask(backendText)
-                                backendText = ""
-                                notice = "已提交独立后台任务；等待 response.event"
+                                if (graph.live.startBackendTask(backendText)) {
+                                    backendText = ""
+                                    notice = "已提交独立后台任务；等待 response.event"
+                                } else notice = "未启动：请确认处于 Responses 模式且当前没有进行中的后台任务"
                             } else notice = "需要连接中且为 Responses 模式"
                         }, compact = true, enabled = backendText.isNotBlank() && state.canText && state.delegation == DelegationMode.RESPONSES)
                     }

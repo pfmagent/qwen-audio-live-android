@@ -227,4 +227,34 @@ class SessionConfigTest {
         assertTrue(EventIds.new("x").startsWith("x_"))
         assertTrue(EventIds.audio("abcdef123456", 7).length <= 128)
     }
+
+    @Test fun invalidEndpointPortAndTurnServersAreRejected() {
+        // URI accepts out-of-range ports; validation must reject them before OkHttp throws.
+        assertNotNull(Endpoints.validateOverride("wss://proxy.example:99999/live"))
+        assertNull(Endpoints.validateOverride("wss://proxy.example:8443/live"))
+        var threw = false
+        try {
+            Endpoints.liveWsUrl(AppConfig(endpointOverride = "wss://proxy.example:99999/live"))
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue("liveWsUrl must reject port > 65535", threw)
+
+        val turn = SessionUpdateBuilder.validate(AppConfig(stunServers = listOf("turn:turn.example:3478")), hasApiKey = true, aoqSupported = true)
+        assertTrue(turn.errors.any { it.contains("ICE") })
+        val stun = SessionUpdateBuilder.validate(AppConfig(stunServers = listOf("stun:stun.miwifi.com:3478")), hasApiKey = true, aoqSupported = true)
+        assertTrue(stun.errors.none { it.contains("ICE") })
+    }
+
+    @Test fun presetsDoNotTouchStandbyOrBackendModel() {
+        val base = AppConfig(standbyEnabled = true, idleTimeoutS = 12, vadThreshold = 0.6, backendModel = "qwen4-max")
+        val quick = Presets.all.first { it.key == "quick" }.apply(base)
+        assertTrue("快速开始 must keep standby settings", quick.standbyEnabled)
+        assertEquals(12, quick.idleTimeoutS)
+        val client = Presets.all.first { it.key == "client" }.apply(base)
+        assertEquals("库存 Client must keep the backend model", "qwen4-max", client.backendModel)
+        // Switching back to Responses after the client preset still passes validation.
+        val back = client.copy(delegation = DelegationMode.RESPONSES)
+        assertTrue(SessionUpdateBuilder.validate(back, hasApiKey = true, aoqSupported = true).ok)
+    }
 }

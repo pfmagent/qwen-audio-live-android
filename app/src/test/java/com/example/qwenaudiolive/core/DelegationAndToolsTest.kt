@@ -262,6 +262,62 @@ class DelegationAndToolsTest {
         router.close()
     }
 
+    @Test fun updateUsesNewestConditionInsteadOfOldContext() = runTest {
+        val sent = ArrayList<JsonValue>()
+        val runner = DemoClientTaskRunner(backgroundScope, { sent.add(it) }, {}, stepDelayMs = 100)
+        runner.onEvent(created("task_1", "帮我查一下黑色折叠伞的库存"))
+        advanceTimeBy(50)
+        runner.onEvent(update("update_2", "task_1", "把黑色改成蓝色"))
+        advanceTimeBy(5_000)
+        val blue = sent.last { it["type"]?.string == "session.commentary.append" }
+        assertTrue(blue["content"]?.string!!.contains("蓝色"))
+        assertTrue(blue["content"]?.string!!.contains("4"))
+        assertEquals("蓝色", runner.snapshot().single().color)
+
+        // Old context still mentions 折叠伞/黑色; the new summary asks for 水杯 and must win.
+        val withOldContext = update("update_3", "task_1", "把折叠伞改成水杯").let { ev ->
+            ev.merging(JsonValue.of("context" to JsonValue.of("messages" to listOf(JsonValue.of("content" to "之前查的是黑色折叠伞")))))
+        }
+        runner.onEvent(withOldContext)
+        advanceTimeBy(5_000)
+        val cup = sent.last { it["type"]?.string == "session.commentary.append" }
+        assertEquals("水杯", runner.snapshot().single().item)
+        assertTrue(cup["content"]?.string!!.contains("水杯"))
+        assertTrue(!cup["content"]?.string!!.contains("折叠伞"))
+    }
+
+    @Test fun undeclaredFrontToolIsNotExecuted() = runTest {
+        val sent = ArrayList<JsonValue>()
+        val router = ToolRouter(
+            backgroundScope, { sent.add(it) }, {}, { ctx() },
+            allowedFrontTools = { setOf(DemoTools.GET_CURRENT_TIME) },
+            workDispatcher = UnconfinedTestDispatcher(testScheduler),
+        )
+        router.onSessionEvent(JsonValue.of(
+            "type" to "session.event",
+            "event" to JsonValue.of("type" to "response.output_item.done", "item" to JsonValue.of(
+                "type" to "function_call", "name" to DemoTools.LOOKUP_STOCK, "call_id" to "call_x",
+                "arguments" to "{\"item\":\"折叠伞\",\"color\":\"黑色\"}", "status" to "completed",
+            )),
+        ))
+        assertEquals(1, sent.size)
+        val out = JsonValue.parse(sent[0]["item"]?.get("output")?.string ?: "{}")!!
+        assertEquals("unknown_tool", out["code"]?.string)
+        assertNull("undeclared tool must not return stock data", out["stock"])
+        router.close()
+    }
+
+    @Test fun proactiveTextRoundWithoutCallsDoesNotContinue() = runTest {
+        val sent = ArrayList<JsonValue>()
+        val router = ToolRouter(backgroundScope, { sent.add(it) }, {}, { ctx() }, allowedBackendTools = { setOf(DemoTools.CALCULATE) }, workDispatcher = UnconfinedTestDispatcher(testScheduler))
+        router.onResponseEvent(JsonValue.of(
+            "type" to "response.event",
+            "event" to JsonValue.of("type" to "response.completed", "response" to JsonValue.of("id" to "resp_t1", "usage" to JsonValue.of("input_tokens" to 20, "output_tokens" to 14, "total_tokens" to 34))),
+        ), proactiveActive = true)
+        assertTrue("a plain text round must not trigger response.create", sent.none { it["type"]?.string == "response.create" })
+        router.close()
+    }
+
     @Test fun failedBackendResponseDoesNotContinue() = runTest {
         val sent = ArrayList<JsonValue>()
         val router = ToolRouter(backgroundScope, { sent.add(it) }, {}, { ctx() }, allowedBackendTools = { setOf(DemoTools.CALCULATE) }, workDispatcher = UnconfinedTestDispatcher(testScheduler))

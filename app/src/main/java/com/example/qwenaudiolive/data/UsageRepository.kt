@@ -111,10 +111,15 @@ data class UsageRecord(
             "error" -> "错误关闭"
             "connection_lost" -> "连接中断"
             "local_force" -> "本地强制结束"
-            "close_timeout", "error_timeout", "close_failed" -> "未确认（未收到关闭回执）"
-            "connection_failed" -> "连接失败（未产生用量）"
+            "close_timeout", "error_timeout", "close_failed", "session_updated_timeout" -> "未确认（未收到关闭回执）"
+            "connection_failed" -> "连接失败"
+            "media_failed" -> "媒体连接失败"
+            "media_missing" -> "媒体未初始化"
+            "prepare_failed" -> "传输初始化失败"
+            "send_failed" -> "请求发送失败"
+            "handle_exception" -> "内部处理异常"
             null -> "未确认"
-            else -> reason
+            else -> "异常结束（$reason）"
         }
 
         fun fromJson(v: JsonValue): UsageRecord? {
@@ -184,10 +189,11 @@ class UsageRepository(
         val merged = ArrayList(loaded)
         if (recovered != null) {
             if (merged.none { it.id == recovered.id }) {
-                // A draft was never closed normally: do not keep a stale close reason.
+                // A draft was never closed normally: do not keep a stale close reason, and keep the
+                // last known timestamp so a session crossing midnight stays on its original day.
                 val provisional = recovered.copy(
                     confirmed = false, closeReason = null,
-                    endedAt = maxOf(recovered.endedAt, clock()),
+                    endedAt = recovered.endedAt.coerceAtLeast(recovered.startedAt),
                 )
                 merged.add(provisional)
                 recoveredDraft = provisional

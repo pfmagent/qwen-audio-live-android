@@ -36,13 +36,20 @@ class ControlSocket(
 
     fun connect() {
         Diag.info("ws", "ws.connect", "正在连接控制 WebSocket：${Redactor.safeUrl(url)}", trace = trace, conn = conn)
-        val req = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer $apiKey")
-            .header("User-Agent", "QwenAudioLive-Android/1.0")
-            .build()
-        val ws = shared.newWebSocket(req, listener)
-        synchronized(lock) { socket = ws }
+        try {
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $apiKey")
+                .header("User-Agent", "QwenAudioLive-Android/1.0")
+                .build()
+            val ws = shared.newWebSocket(req, listener)
+            synchronized(lock) { socket = ws }
+        } catch (t: Throwable) {
+            // OkHttp validates URLs and header values synchronously; surface it through onFailure
+            // instead of crashing the UI thread.
+            Diag.error("ws", "ws.connect_failed", "创建 WebSocket 连接失败：${t.message ?: t.javaClass.simpleName}", trace = trace, conn = conn, err = Diag.throwableError(t))
+            if (terminated.compareAndSet(false, true)) onFailure(t, null)
+        }
     }
 
     fun send(event: JsonValue): Boolean {

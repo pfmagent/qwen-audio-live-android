@@ -143,19 +143,47 @@ class SettingsStore(private val context: Context) {
         Diag.info("config", "config.reset", "已恢复默认配置")
     }
 
-    /** [remember] true seals the key in AndroidKeyStore; false keeps it in memory only. */
-    fun setKey(raw: String, remember: Boolean = _rememberKey.value) {
+    /**
+     * [remember] true seals the key in AndroidKeyStore; false keeps it in memory only.
+     * Returns false when persisting/removing the sealed key failed; in that case the key
+     * stays usable for this run only and the caller must tell the user instead of
+     * claiming it was saved.
+     */
+    fun setKey(raw: String, remember: Boolean = _rememberKey.value): Boolean {
         val key = raw.trim()
         _apiKey.value = key
-        _rememberKey.value = remember
-        Defaults.set(KEY_REMEMBER, remember)
-        runCatching {
-            if (remember && key.isNotEmpty()) Keychain.set(key, KEY_API) else Keychain.remove(KEY_API)
-        }.onFailure {
-            Diag.warn("config", "config.key_store_failed", "保存 API Key 失败：${it.message}")
+        var effectiveRemember = remember
+        var persisted = true
+        if (remember && key.isNotEmpty()) {
+            persisted = runCatching { Keychain.set(key, KEY_API) }.onFailure {
+                Diag.error("config", "config.key_store_failed", "保存 API Key 到 AndroidKeyStore 失败：${it.message ?: it.javaClass.simpleName}", err = Diag.throwableError(it))
+            }.isSuccess
+            if (!persisted) {
+                // Never leave an older sealed key behind to be silently loaded next launch.
+                runCatching { Keychain.remove(KEY_API) }
+                effectiveRemember = false
+            }
+        } else if (!remember) {
+            runCatching { Keychain.remove(KEY_API) }.onFailure {
+                persisted = false
+                Diag.error("config", "config.key_store_clear_failed", "移除本机加密保存的 API Key 失败：${it.message ?: it.javaClass.simpleName}", err = Diag.throwableError(it))
+            }
+        }
+        if (!persisted) {
+            _rememberKey.value = false
+            Defaults.set(KEY_REMEMBER, false)
+        } else {
+            _rememberKey.value = effectiveRemember
+            Defaults.set(KEY_REMEMBER, effectiveRemember)
         }
         Redactor.registerKey(key)
-        Diag.info("config", "config.key_changed", if (key.isEmpty()) "已清除 API Key" else "已更新 API Key（${if (remember) "加密保存" else "仅本次使用"}）", data = JsonValue.of("chars" to key.length, "remember" to remember))
+        val msg = when {
+            key.isEmpty() -> if (persisted) "已清除 API Key" else "已清除内存中的 API Key（本机加密存储移除失败）"
+            persisted -> "已更新 API Key（${if (effectiveRemember) "加密保存" else "仅本次使用"}）"
+            else -> "已更新 API Key（仅本次内存生效，持久化失败）"
+        }
+        Diag.info("config", "config.key_changed", msg, data = JsonValue.of("chars" to key.length, "remember" to effectiveRemember, "persisted" to persisted))
+        return persisted
     }
 
     fun clearKey() = setKey("")

@@ -29,19 +29,32 @@
 6. **待机计时**：`usage.updated` 的 `active_seconds + paused_seconds = seconds`；待机中仍上报；`session.resumed` 后活跃时间继续；静音（手动 mute）不等于待机。
 7. **克隆音色**：`query_voice` 可立即 OK；`session.updated` 回显 `voice_id` 确认服务端接受；删除后本地记录移除并把当前音色回退为 `zhixia`。
 
+## 第二轮全量测试与修复验证（2026-12-31 晚，同日）
+
+针对全量功能测试与模块审查发现的缺陷完成修复后，重新进行了离线演示手测、74 项 JVM 单测、9 项仪器测试、lint（见 README/AGENTS 基线），并对关键改动做了真实服务回归（北京 `qwen-audio-4-live` beta，短会话）：
+
+| 场景 | 结果与证据 |
+| --- | --- |
+| 会话中切换系统音色 | 修复前实测：`session.update{session:{voice:"yunshu"}}` 被服务端拒绝：`'session.voice' cannot be changed to 'yunshu' during a session. Please start a new session.`（`code=invalid_value, param=session.voice`）。修复后 App 在真实会话进行中不再发送该更新，只把选择保存为下次连接音色：日志 `voice.next_connection`，音色页显示“当前 知夏 / 下次 云舒”，当前账本记录仍为 `zhixia`；结束会话后重新连接（实测含 WebRTC 会话），`session.updated` 回显 `voice=yunshu` 且连接正常。离线演示仍支持即时切换。 |
+| 实验室独立后台任务（主动 `response.create`） | 输入 `What is 21 multiplied by 2? Reply with only the number.` 后发 `response.item.create` + `response.create`。**服务端随后**：① 以服务端任务 ID `task_4eba…` 发 `task.updated(running)`（早于首个 response 事件）；② 所有 `response.event` 外层 `delegation_id` 回显我方 `response.create` 的 `event_id`（`bcreate_…`）；③ 后台模型自动调用已声明的后台函数 `calculate`（`arguments={"expression": "21 * 2"}`），App 以 `response.item.create` 回传 `function_call_output` 后服务端**自动续推**（客户端未再发 `response.create`）；④ `response.completed.response.output=[]`，第二轮的最终文本 `42` 经 `response.output_text.delta` 到达；⑤ 以 `task.updated(completed, task_4eba…)` 结束。修复前 UI 拆成两张卡（`task_…` 自动委派卡 + `bcreate_…` 永久“进行中”卡）；修复后仅一张“独立后台任务”卡：已完成、文本 42、备注 `任务已完成（task.updated）`。三次实测后台 Token 分别为 2398 / 2435 / 2439（两轮按 `response.id` 去重求和）。 |
+| WebRTC 复测 | 修复 `WebRtcMedia`（ICE 超时失败、close 唤醒、就绪后 FAILED/断链检测）后再次真实连接：Offer/Answer、`PeerConnection CONNECTED`、`oai-events`+`txt` DataChannel、远端音轨、就绪 1788 ms；使用上次保存的新音色 `yunshu`；关闭后最终 usage 确认（16.0s，¥0.0480）。RTP 真实语音内容仍因模拟器 `-no-audio` 未验证。 |
+| 离线演示多轮与静音 | 修复 Demo 字幕时间线（随真实时间推进 + 1.3s 间隔）与本地气泡入列顺序后：两轮对话显示 4 个独立且顺序正确的气泡；模拟静音/恢复（`已静音` → `恢复麦克风`）可用；用量页演示卡显示“会话估算：不计费”。 |
+| 前台服务与通知 | 连接真实服务时 Android 13+ 请求通知权限；前台服务按会话状态启动/刷新/停止，WebSocket/WebRTC 会话结束后自动停止；仅文字 WS 模式按是否授予录音权限决定是否声明 `MICROPHONE` FGS 类型。 |
+| 诊断包 | 导出 zip 包含 `summary.md`、`events.jsonl`（含 `seq`）、`config.json`、`README.txt`；文案修正 `logcat -s` 通配符误导；崩溃报告保留供导出。 |
+
 ## 未验证 / 限制
 
 - **AOQ**：无 arm64 真机；只完成编译、AAR API 核对、`AoqMapping` 单测、x86 门控仪器测试。真实凭证连接、采样率（16k/24k vs 48k）、事件路由（控制 WS vs AOQ Data 轨）、`ws_audio` 副本、关闭顺序均未真机验证。
 - **WebRTC 实际语音**：模拟器以 `-no-audio` 启动，信令、ICE、PeerConnection、DataChannel、远端音轨与关闭已验证；但未通过 RTP 发送真实语音并验证识别/播报。真实手机/带音频模拟器待补测。
 - **`request_user_input`**：未在真实服务触发；仅由单测验证不执行/不回传。
-- **独立后台任务（主动 `response.create`）**：只在 Demo/单测验证，真实服务未触发。
 - **历史消息**：真实服务未发送非空 `session.input`；仅单测验证字段与上限。
 - **alpha 模型 / 仅文字 modalities / 新加坡地域**：未真实联调。
+- **TURN**：当前只支持 `stun:` 服务器，TURN 认证未实现。
 - 模拟器语音回放使用 debug 钩子，不是真实麦克风；真实设备上的 AEC/回声、省电/前台服务在后台的表现仍需真机确认。
 
 ## 复现方式（后续 AI/开发者）
 
 1. 用 build 变体安装 debug APK；按 `AGENTS.md` 第 3 节在应用内输入 Key。
 2. 无麦克风模拟器：将 16 kHz 单声道 PCM16LE 原始文件推到 `files/debug-uplink.pcm`（debug-only；参考 `WsAudio` 的 `debugPcm`）。可用示例 WAV 降采样得到；发送 8 秒语音后继续静音帧即可观察真实回复。**测试后删除该文件并 `pm clear` 应用数据。**
-3. 全程用 `adb logcat -s QwenLive.*` 或导出诊断包观察；按 `trace` 过滤 `events.jsonl`。
+3. 全程用 `adb logcat -d | grep -E "QwenLive\."`（PowerShell 用 `Select-String`）或导出诊断包观察；按 `trace` 过滤 `events.jsonl`。
 4. 每次都尽快 `session.close`；本次验证总费用约 ¥1 量级（按刊例价估算）。

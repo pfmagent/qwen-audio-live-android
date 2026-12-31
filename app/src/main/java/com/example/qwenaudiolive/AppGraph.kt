@@ -9,11 +9,16 @@ import com.example.qwenaudiolive.data.VoiceRepository
 import com.example.qwenaudiolive.support.Diag
 import com.example.qwenaudiolive.support.LogLevel
 import com.example.qwenaudiolive.support.Platform
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import java.io.File
 
 /** Manual object graph, in the spirit of Alma's application-scoped AppModel. */
 class AppGraph(context: Context) {
     val appContext: Context = context.applicationContext
+    /** App-scoped work (voice polling/delete) that must survive tab switches and sheet dismissal. */
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     val settings = SettingsStore(appContext)
     val usage = UsageRepository(File(appContext.filesDir, "usage"))

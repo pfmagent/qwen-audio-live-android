@@ -170,7 +170,7 @@ object Diagnostics {
         - last-crash.txt 上次未捕获异常报告（如有）。
 
         events.jsonl 字段：
-        ts/t/level/cat/event/msg/trace/conn/sid/dur_ms/data/err，以及可选的
+        ts/t/seq/level/cat/event/msg/trace/conn/sid/dur_ms/data/err，以及可选的
         event_id/client_event_id/delegation_id/target_delegation_id/call_id/response_id/request_event_id。
         msg 为中文；event 为稳定英文编码；trace 是每次连接尝试的 8 位诊断编号。
 

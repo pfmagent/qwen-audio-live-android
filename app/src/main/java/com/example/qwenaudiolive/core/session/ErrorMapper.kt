@@ -11,10 +11,14 @@ object ErrorMapper {
         val param = e["param"]?.string
         val msg = e["message"]?.string.orEmpty().ifBlank { "服务端未提供错误说明" }
         val reqId = e["event_id"]?.string
-        val recoverable = type == "invalid_request_error"
+        // Configuration rejection cannot be fixed within the same session: treat as fatal so the
+        // real error is shown immediately instead of waiting for the 20 s session.updated timeout.
+        val recoverable = type == "invalid_request_error" && !code.contains("invalid_session_configuration")
         val (title, friendly) = when {
             code.contains("invalid_session_configuration") && param == "session.voice" ->
                 "音色不可用" to "当前音色不被该会话接受${param?.let { "（$it）" }.orEmpty()}。请换用系统音色、检查克隆音色状态，或确认当前为 beta 模型。"
+            (code.contains("invalid_value") || code.contains("unsupported_value")) && param == "session.voice" ->
+                "当前会话不可切换音色" to "服务端不允许在会话中更换音色（param=session.voice）。已保持原音色；请结束会话后以新音色重新连接。"
             code.contains("invalid_session_configuration") ->
                 "会话配置被拒绝" to "服务端拒绝了会话参数${param?.let { "（$it）" }.orEmpty()}：$msg。请检查提示词、工具、委派或历史配置。"
             code.contains("invalid_event_state") ->

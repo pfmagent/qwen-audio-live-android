@@ -32,7 +32,7 @@ enum class LogLevel(val key: String, val label: String, val rank: Int) {
 }
 
 private val STANDARD_KEYS = setOf(
-    "ts", "t", "level", "cat", "event", "msg", "trace", "conn", "sid", "dur_ms", "data", "err",
+    "ts", "t", "seq", "level", "cat", "event", "msg", "trace", "conn", "sid", "dur_ms", "data", "err",
 )
 private val ID_KEYS = listOf(
     "event_id", "client_event_id", "delegation_id", "target_delegation_id",
@@ -53,11 +53,14 @@ data class LogEntry(
     val ids: Map<String, String> = emptyMap(),
     val data: JsonValue? = null,
     val err: JsonValue? = null,
+    /** Process-wide unique id assigned at write time; used as a stable list key. */
+    val seq: Long = 0L,
 ) {
     fun toJson(): JsonValue {
         val m = LinkedHashMap<String, JsonValue>()
         m["ts"] = JsonValue.Str(Iso.format(at))
         m["t"] = JsonValue.Num(monoMs.toDouble())
+        if (seq > 0) m["seq"] = JsonValue.Num(seq.toDouble())
         m["level"] = JsonValue.Str(level.key)
         m["cat"] = JsonValue.Str(cat)
         m["event"] = JsonValue.Str(event)
@@ -99,6 +102,7 @@ data class LogEntry(
                 ids = ids,
                 data = v["data"],
                 err = v["err"],
+                seq = v["seq"]?.long ?: 0L,
             )
         }
 
@@ -266,8 +270,10 @@ object CrashLog {
         private set
 
     fun install(context: Context) {
-        val f = File(File(context.filesDir, "diagnostics").apply { mkdirs() }, "last-crash.txt")
+        val dir = File(context.filesDir, "diagnostics").apply { mkdirs() }
+        val f = File(dir, "last-crash.txt")
         file = f
+        marker = File(dir, ".last-crash-carried")
         last = runCatching { f.takeIf { it.exists() }?.readText() }.getOrNull()?.takeIf { it.isNotBlank() }
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
@@ -276,16 +282,30 @@ object CrashLog {
         }
     }
 
-    /** Carry the previous run's crash into the structured log once, then remove it. */
+    private var marker: File? = null
+
+    /** Current crash report for diagnostics exports (kept until logs are cleared or a new crash overwrites it). */
+    fun current(): String? = last ?: runCatching { file?.takeIf { it.isFile }?.readText() }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    /** Carry the previous run's crash into the structured log once; the file is kept for diagnostics. */
     fun carryIntoLog() {
         val text = last ?: return
-        Diag.error(
-            cat = "app", event = "crash.previous",
-            msg = "上次运行发生未捕获异常，崩溃报告已带入诊断日志",
-            data = JsonValue.of("excerpt" to Redactor.redactText(text, 2000), "chars" to text.length),
-        )
+        val hash = Redactor.hashPrefix(text)
+        val carried = runCatching { marker?.takeIf { it.isFile }?.readText() }.getOrNull()
+        if (carried != hash) {
+            Diag.error(
+                cat = "app", event = "crash.previous",
+                msg = "上次运行发生未捕获异常，崩溃报告已带入诊断日志",
+                data = JsonValue.of("excerpt" to Redactor.redactText(text, 2000), "chars" to text.length),
+            )
+            runCatching { marker?.writeText(hash) }
+        }
+    }
+
+    fun clear() {
         last = null
         runCatching { file?.delete() }
+        runCatching { marker?.delete() }
     }
 
     private fun report(thread: Thread, error: Throwable): String {
@@ -420,7 +440,8 @@ object Diag {
 
     fun clear() {
         testEntries?.clear()
-        LogStore.clear()
+        runCatching { LogStore.clear() }
+        runCatching { CrashLog.clear() }
     }
 
     private fun write(
@@ -432,10 +453,11 @@ object Diag {
         val entry = LogEntry(
             at = Instant.now(),
             monoMs = monoNow(),
+            seq = nextSeq(),
             level = level,
             cat = cat,
             event = event,
-            msg = msg,
+            msg = Redactor.redactText(msg, 2000),
             trace = trace,
             conn = conn,
             sid = sid,

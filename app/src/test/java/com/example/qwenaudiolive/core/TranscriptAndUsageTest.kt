@@ -87,6 +87,26 @@ class TranscriptAndUsageTest {
         assertTrue(u.isClosed)
     }
 
+    @Test fun jsonNullAndEmptyUsageNeverClearSnapshotOrCountAsFinal() {
+        val u = UsageAccumulator()
+        assertTrue(u.onUsageUpdated(JsonValue.of("usage" to JsonValue.of("seconds" to 12.0, "active_seconds" to 12.0, "paused_seconds" to 0.0))))
+        val before = u.snapshotCount
+        assertFalse(u.onUsageUpdated(JsonValue.of("usage" to JsonValue.Null)))
+        assertFalse(u.onUsageUpdated(JsonValue.of("usage" to JsonValue.of())))
+        assertFalse(u.onUsageUpdated(JsonValue.of("usage" to JsonValue.of("seconds" to "12"))))
+        assertEquals(before, u.snapshotCount)
+        assertEquals(12.0, u.display().seconds, 0.0001)
+        // session.closed with JSON null / {} usage falls back to the last snapshot (unconfirmed), never "0 s final".
+        assertFalse(u.onClosed(JsonValue.of("reason" to "close_requested", "usage" to JsonValue.Null)))
+        assertFalse(u.isFinal)
+        assertEquals(12.0, u.display().seconds, 0.0001)
+        val u2 = UsageAccumulator()
+        u2.onUsageUpdated(JsonValue.of("usage" to JsonValue.of("seconds" to 7.0, "active_seconds" to 7.0, "paused_seconds" to 0.0)))
+        assertFalse(u2.onClosed(JsonValue.of("reason" to "close_requested", "usage" to JsonValue.of())))
+        assertFalse(u2.isFinal)
+        assertEquals(7.0, u2.display().seconds, 0.0001)
+    }
+
     @Test fun unconfirmedCloseKeepsLastSnapshotForProvisionalRecord() {
         val u = UsageAccumulator()
         u.onUsageUpdated(JsonValue.of("usage" to JsonValue.of("seconds" to 4.0, "active_seconds" to 3.0, "paused_seconds" to 1.0)))
@@ -130,6 +150,11 @@ class TranscriptAndUsageTest {
         assertNull(Calculator.eval("alert(1)"))
         assertEquals("4736", Calculator.format(4736.0))
         assertEquals("4262.4", Calculator.format(4262.4))
+        // Large magnitudes must not wrap through Long during rounding.
+        val big = Calculator.eval("999999999999999 * 7")!!
+        assertEquals(6999999999999993.0, big, 0.0)
+        assertTrue(Calculator.format(big).startsWith("6999999999999993"))
+        assertEquals("6999999999999993", Calculator.format(big))
     }
 
     @Test fun demoToolsReturnDeterministicStructuredResults() {

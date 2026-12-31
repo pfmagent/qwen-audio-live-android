@@ -119,31 +119,47 @@ class DemoClientTaskRunner(
     private fun sendSafe(event: JsonValue, taskId: String? = null) {
         if (closed) return
         runCatching { send(event) }.onFailure {
-            Diag.error("delegation", "delegation.send_failed", "发送委派回传事件失败：${it.message}", trace = trace, ids = taskId?.let { mapOf("delegation_id" to it) } ?: emptyMap(), err = Diag.throwableError(it))
+            Diag.error("delegation", "delegation.send_failed", "发送委派回传事件失败：${it.message}", trace = trace, ids = taskId?.let { id -> mapOf("delegation_id" to id) } ?: emptyMap(), err = Diag.throwableError(it))
         }
     }
 
+    /** Context first, then the newest user condition last, so "latest mention wins" is well-defined. */
     private fun fullText(event: JsonValue): String {
         val parts = ArrayList<String>()
-        event["summary"]?.string?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
+        event["context"]?.get("summary")?.string?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
+        event["context"]?.get("messages")?.array?.forEach { m -> m["content"]?.string?.takeIf { it.isNotBlank() }?.let { parts.add(it) } }
         event["arguments"]?.string?.let { raw ->
             JsonValue.parse(raw)?.let { a ->
-                a["request"]?.string?.let { parts.add(it) }
                 a["summary"]?.string?.let { parts.add(it) }
+                a["request"]?.string?.let { parts.add(it) }
             }
         }
-        event["context"]?.get("messages")?.array?.forEach { m -> m["content"]?.string?.takeIf { it.isNotBlank() }?.let { parts.add(it) } }
-        event["context"]?.get("summary")?.string?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
         event["supplements"]?.array?.forEach { s ->
-            s["summary"]?.string?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
             s["context"]?.get("messages")?.array?.forEach { m -> m["content"]?.string?.takeIf { it.isNotBlank() }?.let { parts.add(it) } }
+            s["summary"]?.string?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
         }
+        event["summary"]?.string?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
         return parts.joinToString("\n")
     }
 
+    /**
+     * Only the newest condition text of an update operation (summary / arguments / latest
+     * supplement). Old context of the root task must not override what the user just asked.
+     */
+    private fun latestConditionText(event: JsonValue): String {
+        val parts = ArrayList<String>()
+        event["arguments"]?.string?.let { raw -> JsonValue.parse(raw)?.get("summary")?.string?.let { parts.add(it) } }
+        event["supplements"]?.array?.lastOrNull()?.get("summary")?.string?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
+        event["summary"]?.string?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
+        return parts.joinToString("\n").ifBlank { fullText(event) }
+    }
+
+    /** Picks the candidate mentioned LAST in the text (e.g. "把黑色改成蓝色" → 蓝色). */
     private fun parseQuery(text: String): Query {
-        val item = listOf("折叠伞", "雨伞", "水杯", "背包", "雨衣").firstOrNull { text.contains(it) }
-        val color = listOf("黑色", "白色", "蓝色", "灰色", "黄色").firstOrNull { text.contains(it) }
+        fun lastMention(candidates: List<String>): String? =
+            candidates.filter { text.contains(it) }.maxByOrNull { text.lastIndexOf(it) }
+        val item = lastMention(listOf("折叠伞", "雨伞", "水杯", "背包", "雨衣"))
+        val color = lastMention(listOf("黑色", "白色", "蓝色", "灰色", "黄色"))
         return Query(item, color)
     }
 
@@ -162,7 +178,7 @@ class DemoClientTaskRunner(
             tasks[opId] = view
             opToTask[opId] = opId
         }
-        Diag.info("delegation", "delegation.created", "收到 Client 委派：$objective", trace = trace, ids = mapOf("delegation_id" to opId), data = JsonValue.of("item" to q.item, "color" to q.color))
+        Diag.info("delegation", "delegation.created", "收到 Client 委派任务（${objective.length} 字）", trace = trace, ids = mapOf("delegation_id" to opId), data = JsonValue.of("item" to q.item, "color" to q.color, "summary" to summaryText(objective, 200)))
         emit()
         startQuery(opId, opId, q, resumed = false)
     }
@@ -178,7 +194,7 @@ class DemoClientTaskRunner(
             return
         }
         synchronized(lock) { opToTask[opId] = taskId }
-        val q = parseQuery(fullText(event))
+        val q = parseQuery(latestConditionText(event))
         var merged: Query? = null
         update(taskId) { t ->
             val mq = Query(q.item ?: t.item, q.color ?: t.color)
@@ -192,7 +208,7 @@ class DemoClientTaskRunner(
             )
         }
         val mq = merged ?: return
-        Diag.info("delegation", "delegation.update", "任务收到补充条件：${summary.ifBlank { "（无摘要）" }}", trace = trace, ids = mapOf("delegation_id" to opId, "target_delegation_id" to target), data = JsonValue.of("item" to mq.item, "color" to mq.color))
+        Diag.info("delegation", "delegation.update", "任务收到补充条件（${summary.length} 字）", trace = trace, ids = mapOf("delegation_id" to opId, "target_delegation_id" to target), data = JsonValue.of("item" to mq.item, "color" to mq.color, "summary" to summaryText(summary, 200)))
         // Cancel any in-flight pass; the update operation gets the new progress/result.
         synchronized(lock) { jobs.remove(taskId)?.cancel() }
         startQuery(taskId, opId, mq, resumed = true)
@@ -340,7 +356,7 @@ class DemoClientTaskRunner(
                         activeOpId = opId, updatedAt = clock(),
                     )
                 }
-                Diag.info("delegation", "delegation.result", "任务完成并回传结果：$result", trace = trace, ids = mapOf("delegation_id" to opId), data = JsonValue.of("item" to item, "color" to query.color))
+                Diag.info("delegation", "delegation.result", "任务完成并回传结果（${result.length} 字）", trace = trace, ids = mapOf("delegation_id" to opId), data = JsonValue.of("item" to item, "color" to query.color, "result" to summaryText(result, 300)))
                 sendSafe(Outbound.commentaryAppend(opId, result), taskId)
             } catch (_: CancellationException) {
                 // Cancelled by cancel/update/close.
@@ -355,6 +371,9 @@ class DemoClientTaskRunner(
         }
         synchronized(lock) { jobs[taskId] = job }
     }
+
+    private fun summaryText(raw: String, max: Int): com.example.qwenaudiolive.support.JsonValue =
+        com.example.qwenaudiolive.support.Redactor.summarizeText(raw, Diag.recordText, max)
 
     private fun resultText(item: String, color: String?): String {
         val r = DemoTools.lookupStock(item, color)

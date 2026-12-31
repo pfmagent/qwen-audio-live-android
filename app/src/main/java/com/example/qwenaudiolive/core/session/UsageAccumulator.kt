@@ -62,6 +62,10 @@ class UsageAccumulator {
     private val backendByResponse = LinkedHashMap<String, TokenRow>()
     private var anonymousSeq = 0
 
+    companion object {
+        private val USAGE_NUM_KEYS = setOf("seconds", "active_seconds", "paused_seconds")
+    }
+
     fun reset() {
         latest = UsageNumbers()
         final = null
@@ -92,24 +96,29 @@ class UsageAccumulator {
         event["session"]?.get("id")?.string?.takeIf { it.isNotEmpty() }?.let { serverSessionId = it }
     }
 
+    /** A usage object is valid only when it carries at least one numeric seconds field. */
+    private fun validUsage(v: JsonValue?): Boolean {
+        val o = v?.obj ?: return false
+        return USAGE_NUM_KEYS.any { key -> o[key] is JsonValue.Num }
+    }
+
     /** Returns true when the snapshot was accepted. */
     fun onUsageUpdated(event: JsonValue): Boolean {
         if (closed) return false
-        val hasUsage = event["usage"] != null
-        if (!hasUsage) return false
+        if (!validUsage(event["usage"])) return false
         latest = UsageNumbers.from(event)
         snapshots++
         return true
     }
 
-    /** Final usage; returns false when the closed event carried no usage object. */
+    /** Final usage; returns false when the closed event carried no valid usage object. */
     fun onClosed(event: JsonValue): Boolean {
         if (closed) return final != null
         closed = true
         closeReason = event["reason"]?.string
         event["session"]?.get("id")?.string?.takeIf { it.isNotEmpty() }?.let { serverSessionId = it }
         val u = event["usage"]
-        if (u == null) {
+        if (!validUsage(u)) {
             final = null
             return false
         }

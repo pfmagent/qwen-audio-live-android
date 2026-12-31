@@ -32,16 +32,25 @@ object Pricing {
         return PriceSnapshot(active, paused, input, output, rated)
     }
 
-    /** Backend token rates in CNY per million tokens. Unknown/custom models default to 0 = unpriced. */
-    fun backendRates(config: AppConfig, region: Region = config.region): Triple<Double, Double, Boolean> {
-        if (config.delegation != DelegationMode.RESPONSES) return Triple(0.0, 0.0, false)
+    data class BackendRate(val inputPerM: Double, val outputPerM: Double, val rated: Boolean, val custom: Boolean)
+
+    /** Model-level rate lookup independent of the current delegation mode (used by Settings display). */
+    fun modelRates(config: AppConfig, region: Region = config.region): BackendRate {
         if (config.useCustomBackendRates) {
             val i = config.backendInputRate
             val o = config.backendOutputRate
-            if (i != null && o != null && i >= 0 && o >= 0) return Triple(i, o, true)
+            if (i != null && o != null && i >= 0 && o >= 0) return BackendRate(i, o, true, true)
         }
         val built = region.builtInBackendRates[config.backendModel.trim().lowercase(Locale.ROOT)]
-        return if (built != null) Triple(built.first, built.second, true) else Triple(0.0, 0.0, false)
+            ?: return BackendRate(0.0, 0.0, false, false)
+        return BackendRate(built.first, built.second, true, false)
+    }
+
+    /** Backend token rates in CNY per million tokens. Unknown/custom models default to 0 = unpriced. */
+    fun backendRates(config: AppConfig, region: Region = config.region): Triple<Double, Double, Boolean> {
+        if (config.delegation != DelegationMode.RESPONSES) return Triple(0.0, 0.0, false)
+        val r = modelRates(config, region)
+        return Triple(r.inputPerM, r.outputPerM, r.rated)
     }
 
     fun sessionCost(activeSeconds: Double, pausedSeconds: Double, snapshot: PriceSnapshot): Double {

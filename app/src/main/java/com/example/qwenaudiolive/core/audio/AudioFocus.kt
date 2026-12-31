@@ -16,6 +16,7 @@ class CallAudioFocus(
     private val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private var request: AudioFocusRequest? = null
     private var previousMode: Int? = null
+    private var previousSpeaker: Boolean? = null
 
     fun acquire(communicationMode: Boolean = true, speaker: Boolean = true) {
         val manager = am ?: return
@@ -23,8 +24,12 @@ class CallAudioFocus(
             if (communicationMode) {
                 previousMode = manager.mode
                 manager.mode = AudioManager.MODE_IN_COMMUNICATION
-                @Suppress("DEPRECATION")
-                manager.isSpeakerphoneOn = speaker
+                if (speaker) {
+                    @Suppress("DEPRECATION")
+                    if (previousSpeaker == null) previousSpeaker = manager.isSpeakerphoneOn
+                    @Suppress("DEPRECATION")
+                    manager.isSpeakerphoneOn = true
+                }
             }
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -55,10 +60,14 @@ class CallAudioFocus(
         runCatching { request?.let { manager.abandonAudioFocusRequest(it) } }
         request = null
         runCatching {
-            if (previousMode != null) manager.mode = previousMode!!
-            @Suppress("DEPRECATION")
-            manager.isSpeakerphoneOn = false
+            // Restore only what this call actually changed (RTC/AOQ never touched mode/speaker).
+            previousMode?.let { manager.mode = it }
+            previousSpeaker?.let {
+                @Suppress("DEPRECATION")
+                manager.isSpeakerphoneOn = it
+            }
         }
         previousMode = null
+        previousSpeaker = null
     }
 }

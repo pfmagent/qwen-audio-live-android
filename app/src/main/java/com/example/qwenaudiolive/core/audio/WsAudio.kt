@@ -273,6 +273,9 @@ class WsAudio(
                     -1
                 }
                 if (n < 0) {
+                    // stopUplink() unblocks AudioRecord.read() by stopping the recorder; that is a
+                    // normal shutdown, not a microphone failure.
+                    if (!running || !uplinkRunning) break
                     note = "麦克风读取失败，已切换为合成静音帧"
                     runCatching { rec.stop() }
                     runCatching { rec.release() }

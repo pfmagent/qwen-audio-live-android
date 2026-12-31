@@ -76,16 +76,21 @@ fun VoicesScreen(graph: AppGraph, live: LiveUiState, onCloneNew: () -> Unit) {
     var busyId by remember { mutableStateOf<String?>(null) }
     var pendingDelete by remember { mutableStateOf<VoiceRecord?>(null) }
 
+    val effectiveRegion = if (live.active) live.region else config.region
+
     fun useVoice(id: String) {
-        if (live.active) graph.live.switchVoice(id) else {
-            graph.settings.update { it.copy(voice = id) }
-            notice = "已选择 ${Voices.display(id)}；下次连接生效"
+        val hot = graph.live.switchVoice(id)
+        notice = when {
+            hot -> "正在切换音色到 ${Voices.display(id)}，等待服务端确认…"
+            live.active -> "当前会话进行中不支持更换音色：已为下次连接保存 ${Voices.display(id)}；结束会话后重新连接生效"
+            else -> "已选择 ${Voices.display(id)}；下次连接生效"
         }
     }
 
     fun refreshStatus(rec: VoiceRecord) {
         busyId = rec.id
-        scope.launch {
+        // App-scoped: leaving the tab must not cancel polling or leave a stale "查询中" note behind.
+        graph.scope.launch {
             val key = graph.settings.apiKey.value
             if (key.isBlank()) {
                 notice = "请先在配置中填写 API Key"
@@ -105,7 +110,10 @@ fun VoicesScreen(graph: AppGraph, live: LiveUiState, onCloneNew: () -> Unit) {
                 }
                 Diag.info("voice", "voice.refresh_done", "音色 ${rec.id} 状态：${q.status.key}", data = com.example.qwenaudiolive.support.JsonValue.of("status" to q.status.key, "region" to rec.region.key))
             }.onFailure {
-                notice = "查询失败：${it.message}"
+                // Clear the transient polling note on failure/cancellation so the card is never stuck.
+                val cur = graph.voices.records.value.firstOrNull { it.id == rec.id }
+                if (cur != null && cur.note?.startsWith("查询中") == true) graph.voices.upsert(cur.copy(note = null))
+                notice = "查询失败：${it.message ?: "请求被取消"}"
             }
             busyId = null
         }
@@ -113,7 +121,7 @@ fun VoicesScreen(graph: AppGraph, live: LiveUiState, onCloneNew: () -> Unit) {
 
     fun deleteVoice(rec: VoiceRecord) {
         busyId = rec.id
-        scope.launch {
+        graph.scope.launch {
             val key = graph.settings.apiKey.value
             if (key.isBlank()) {
                 notice = "请先在配置中填写 API Key"
@@ -123,7 +131,7 @@ fun VoicesScreen(graph: AppGraph, live: LiveUiState, onCloneNew: () -> Unit) {
             graph.voiceApi.delete(rec.region, key, rec.id).onSuccess {
                 graph.voices.remove(rec.id)
                 notice = "已删除克隆音色 ${rec.prefix}（${rec.id.take(24)}…）"
-                if (config.voice == rec.id) graph.settings.update { it.copy(voice = Voices.DEFAULT) }
+                if (graph.settings.config.value.voice == rec.id) graph.settings.update { it.copy(voice = Voices.DEFAULT) }
                 Diag.info("voice", "voice.deleted", "已删除克隆音色：${rec.id}", data = com.example.qwenaudiolive.support.JsonValue.of("region" to rec.region.key))
             }.onFailure {
                 notice = "删除失败：${it.message}（本地记录保留，可重试）"
@@ -161,7 +169,7 @@ fun VoicesScreen(graph: AppGraph, live: LiveUiState, onCloneNew: () -> Unit) {
                             T("音色复刻工作台", IosFont.callout.copy(fontWeight = FontWeight.SemiBold), Theme.Text.primary)
                         }
                         T("支持录音（16k WAV，10–20 秒最佳）、选择 WAV/MP3/M4A（≤10MB）或公网音频 URL；创建免费，目标模型固定 qwen-audio-4-live。", IosFont.caption, Theme.Text.secondary, Modifier.padding(top = 5.dp))
-                        T("音色与业务空间/地域绑定：需在同一地域创建和连接；当前地域为 ${config.region.label}。Live 无列表 API，voice_id 仅保存在本机。", IosFont.caption, Theme.Text.secondary, Modifier.padding(top = 3.dp))
+                        T("音色与业务空间/地域绑定：需在同一地域创建和连接；当前地域为 ${effectiveRegion.label}。Live 无列表 API，voice_id 仅保存在本机。", IosFont.caption, Theme.Text.secondary, Modifier.padding(top = 3.dp))
                         Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             QButton("克隆新音色", onCloneNew, compact = true, icon = Icons.Rounded.Add)
                         }
@@ -183,8 +191,9 @@ fun VoicesScreen(graph: AppGraph, live: LiveUiState, onCloneNew: () -> Unit) {
             } else {
                 items(cloned, key = { it.id }) { rec ->
                     Box(Modifier.padding(horizontal = 14.dp)) {
-                        val sameRegion = rec.region == config.region
+                        val sameRegion = rec.region == effectiveRegion
                         val using = if (live.active) live.voice == rec.id else config.voice == rec.id
+                        val nextSelected = live.active && !using && config.voice == rec.id
                         CardBox {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 T("克隆 · ${rec.prefix}", IosFont.callout.copy(fontWeight = FontWeight.SemiBold), Theme.Text.primary, Modifier.weight(1f))
@@ -198,7 +207,8 @@ fun VoicesScreen(graph: AppGraph, live: LiveUiState, onCloneNew: () -> Unit) {
                             }
                             T(rec.id, IosFont.caption.copy(fontFamily = Mono), Theme.Text.secondary, Modifier.padding(top = 4.dp), maxLines = 2)
                             T("${rec.region.label} · 更新 ${fmtVoiceTime(rec.updatedAt)}${rec.note?.let { " · $it" }.orEmpty()}", IosFont.caption2, Theme.Text.secondary, Modifier.padding(top = 3.dp))
-                            if (!sameRegion) T("当前地域为 ${config.region.label}，此音色创建于 ${rec.region.label}，切换地域后才能使用。", IosFont.caption, Color(0xFF8A6100), Modifier.padding(top = 4.dp))
+                            if (!sameRegion) T("当前地域为 ${effectiveRegion.label}，此音色创建于 ${rec.region.label}，切换地域后才能使用。", IosFont.caption, Color(0xFF8A6100), Modifier.padding(top = 4.dp))
+                            if (nextSelected) T("已保存为下次连接使用的音色；当前会话保持 ${Voices.display(live.voice)}。", IosFont.caption, Color(0xFFAE7D53), Modifier.padding(top = 2.dp))
                             Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 QButton(if (using) "使用中" else "使用", { useVoice(rec.id) }, compact = true, enabled = rec.status == VoiceStatus.OK && sameRegion && !using && live.pendingVoice == null)
                                 QButton(if (busyId == rec.id) "查询中…" else "查询状态", { refreshStatus(rec) }, compact = true, primary = false, icon = Icons.Rounded.Refresh, enabled = busyId == null)
@@ -224,6 +234,7 @@ fun VoicesScreen(graph: AppGraph, live: LiveUiState, onCloneNew: () -> Unit) {
             items(Voices.all, key = { it.id }) { v ->
                 Box(Modifier.padding(horizontal = 14.dp)) {
                     val using = (if (live.active) live.voice else config.voice) == v.id
+                    val nextSelected = live.active && !using && config.voice == v.id
                     CardBox(padding = 12.dp) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
@@ -232,6 +243,7 @@ fun VoicesScreen(graph: AppGraph, live: LiveUiState, onCloneNew: () -> Unit) {
                                     Spacer(Modifier.width(6.dp))
                                     T(v.id, IosFont.caption2.copy(fontFamily = Mono), Theme.Text.tertiary)
                                     if (using) { Spacer(Modifier.width(6.dp)); Pill("当前", Color(0xFF3F8F72)) }
+                                    if (nextSelected) { Spacer(Modifier.width(6.dp)); Pill("下次", Color(0xFFAE7D53)) }
                                 }
                                 T(v.style, IosFont.caption, Theme.Text.secondary, Modifier.padding(top = 2.dp))
                             }
@@ -384,7 +396,21 @@ fun CloneSheet(graph: AppGraph, onDismiss: () -> Unit) {
                 CardBox(color = Color(0xFFFFF0EF), edge = Color(0xFFF0C4C0), padding = 10.dp) { T(it, IosFont.caption, Color(0xFF8A2E28)) }
             }
             SectionHeader("参考音频来源")
-            SegmentedPicker(CloneMode.entries.map { it.name to it.label }, mode.name, { mode = CloneMode.valueOf(it); preview.stop(); playing = false })
+            SegmentedPicker(CloneMode.entries.map { it.name to it.label }, mode.name, {
+                val next = CloneMode.valueOf(it)
+                if (next != mode) {
+                    // Switching source must release the microphone immediately; otherwise the
+                    // recorder keeps capturing invisibly until the 60 s auto-stop clears picked data.
+                    if (recording || recorder.isRecording) {
+                        recorder.cancel()
+                        recording = false
+                        elapsedMs = 0
+                        level = 0f
+                    }
+                    preview.stop(); playing = false
+                    mode = next
+                }
+            })
             when (mode) {
                 CloneMode.RECORD -> CardBox {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -466,7 +492,7 @@ fun CloneSheet(graph: AppGraph, onDismiss: () -> Unit) {
                 Spacer(Modifier.height(10.dp))
                 T("语言提示（language_hints，单元素）", IosFont.footnote.copy(fontWeight = FontWeight.SemiBold), Theme.Text.primary)
                 Spacer(Modifier.height(5.dp))
-                ChoiceChips(listOf("zh" to "中文 zh", "en" to "English", "yue" to "粤语 yue", "ja" to "日本語", "ko" to "한국어"), language, { language = it })
+                ChoiceChips(listOf("zh" to "中文 zh", "en" to "English", "ja" to "日本語", "ko" to "한국어"), language, { language = it })
                 Spacer(Modifier.height(10.dp))
                 T("最大参考音频长度：${maxLen.toInt()} 秒（3–30）", IosFont.footnote.copy(fontWeight = FontWeight.SemiBold), Theme.Text.primary)
                 Slider(
@@ -485,7 +511,7 @@ fun CloneSheet(graph: AppGraph, onDismiss: () -> Unit) {
             }
             val canSubmit = !busy && created == null && apiKey.isNotBlank() && com.example.qwenaudiolive.data.VoiceCloneApi.validatePrefix(prefix) == null && when (mode) {
                 CloneMode.RECORD -> recorded != null && !recording
-                CloneMode.FILE -> pickedBytes != null
+                CloneMode.FILE -> pickedBytes != null && !recording
                 CloneMode.URL -> com.example.qwenaudiolive.data.VoiceCloneApi.validateUrl(url) == null
             }
             QButton(
@@ -500,7 +526,8 @@ fun CloneSheet(graph: AppGraph, onDismiss: () -> Unit) {
                     busy = true
                     created = null
                     progress = "正在调用 create_voice…"
-                    scope.launch {
+                    // App-scoped: closing the sheet mid-request must not lose a created voice_id.
+                    graph.scope.launch {
                         val region = config.region
                         val key = apiKey
                         val audioDuration = when (mode) {

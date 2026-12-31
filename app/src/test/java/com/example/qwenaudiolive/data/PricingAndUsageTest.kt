@@ -58,6 +58,15 @@ class PricingAndUsageTest {
         assertEquals(Triple(10.938, 32.813, true), Pricing.backendRates(sg))
         val flash = AppConfig(region = Region.BEIJING, delegation = DelegationMode.RESPONSES, backendModel = "qwen3.8-flash")
         assertEquals(Triple(0.8, 2.7, true), Pricing.backendRates(flash))
+        val flashSg = AppConfig(region = Region.SINGAPORE, delegation = DelegationMode.RESPONSES, backendModel = "qwen3.8-flash")
+        assertEquals(Triple(1.094, 3.427, true), Pricing.backendRates(flashSg))
+        // Settings display: model rates are independent of the current delegation mode.
+        val noneMode = AppConfig(region = Region.BEIJING, delegation = DelegationMode.NONE, backendModel = "qwen4-max")
+        assertEquals(Triple(0.0, 0.0, false), Pricing.backendRates(noneMode))
+        val display = Pricing.modelRates(noneMode)
+        assertTrue(display.rated && !display.custom)
+        assertEquals(10.0, display.inputPerM, 1e-9)
+        assertEquals(30.0, display.outputPerM, 1e-9)
         val unknown = AppConfig(region = Region.BEIJING, delegation = DelegationMode.RESPONSES, backendModel = "my-model")
         assertEquals(Triple(0.0, 0.0, false), Pricing.backendRates(unknown))
         val custom = unknown.copy(useCustomBackendRates = true, backendInputRate = 2.0, backendOutputRate = 8.0)
@@ -140,6 +149,8 @@ class PricingAndUsageTest {
         val rec = recoveredRepo.snapshot().first { it.id == "s_partial" }
         assertFalse(rec.confirmed)
         assertEquals("未确认", rec.closeReasonLabel)
+        // Recovery must not rewrite the session's end time to the relaunch time (day bucketing).
+        assertEquals(instant(2026, 12, 31, 11), rec.endedAt)
         assertNotNull(recoveredRepo.recoveredDraft)
         assertFalse(File(dir, "draft.json").exists())
         // A final record with the same id replaces the provisional row and clears the draft.

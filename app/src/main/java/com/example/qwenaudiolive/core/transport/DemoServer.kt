@@ -58,6 +58,11 @@ class DemoServer(
     private data class PendingCall(val callId: String, val name: String, val args: String, val source: String)
     private data class DemoAnswer(val text: String, val usage: JsonValue? = null)
 
+    companion object {
+        /** Larger than TranscriptStore's 1.2 s merge gap. */
+        private const val SEGMENT_GAP_MS = 1300L
+    }
+
     fun startAudio() {
         onNote("离线演示：仅模拟字幕与状态，不产生真实语音")
         onStats(AudioStats(note = "离线演示：模拟音频状态，无真实语音"))
@@ -142,7 +147,9 @@ class DemoServer(
     private fun speak(text: String, then: (() -> Unit)? = null) {
         if (closed) return
         transcriptSeq++
-        val start = lastOutputEndMs + 40
+        // Demo captions share the real start_ms timeline: advance with wall time and leave more
+        // than the 1.2 s segmentation gap so separate turns never merge into one bubble.
+        val start = maxOf(lastOutputEndMs + SEGMENT_GAP_MS, elapsedMs())
         val end = start + (text.length * 45L).coerceAtMost(2500L)
         lastOutputEndMs = end
         send("type" to "session.output_transcript.delta", "delta" to text, "start_ms" to start, "end_ms" to end)
@@ -237,7 +244,11 @@ class DemoServer(
                 send("type" to "session.delegation.get", "offset_ms" to elapsedMs(), "delegation_id" to op, "target_delegation_ids" to listOf(active))
                 return
             }
-            if (awaitingClientInput || lower.contains("只查") || lower.contains("改成") || lower.contains("改为") || lower.contains("黑色") || lower.contains("蓝色")) {
+            val isExplicitFollowUp = awaitingClientInput ||
+                listOf("只查", "只看", "改成", "改为", "换成", "补充", "限定").any { lower.contains(it) }
+            val isColorOnly = (lower.contains("黑色") || lower.contains("蓝色") || lower.contains("白色") || lower.contains("灰色") || lower.contains("黄色")) &&
+                listOf("帮我查", "查一下", "查询一下", "查查", "查一查").none { text.contains(it) }
+            if (isExplicitFollowUp || isColorOnly) {
                 val op = "update_${++taskSeq}"
                 awaitingClientInput = false
                 clientActiveOp = op

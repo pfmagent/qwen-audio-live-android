@@ -28,6 +28,7 @@ import com.example.qwenaudiolive.data.Pricing
 import com.example.qwenaudiolive.data.SettingsStore
 import com.example.qwenaudiolive.data.UsageRecord
 import com.example.qwenaudiolive.data.UsageRepository
+import com.example.qwenaudiolive.service.LiveCallService
 import com.example.qwenaudiolive.support.Diag
 import com.example.qwenaudiolive.support.JsonValue
 import com.example.qwenaudiolive.support.Platform
@@ -80,6 +81,12 @@ class LiveController(
     private var closeTimeout: Job? = null
     private var voiceTimeout: Job? = null
     private var proactiveTimeout: Job? = null
+    private var muteTimeout: Job? = null
+    private var prepareJob: Job? = null
+    /** Incremented for every connection attempt; stale socket/media callbacks compare against it. */
+    @Volatile private var generation = 0
+    /** True once the first session.update was handed to the socket. */
+    @Volatile private var updateSent = false
     private var closeEventId: String? = null
     private var closeRetried = false
     private var configured = false
@@ -98,6 +105,17 @@ class LiveController(
     private var pendingMute: PendingMute? = null
     private var pendingVoice: PendingVoice? = null
     private var proactiveActive = false
+    /** event_ids of every response.create this client sent (Lab task or ToolRouter continuation). */
+    private val localResponseCreateIds = LinkedHashSet<String>()
+    /** Independent tasks started by our own response.create; used to keep all rounds on one card. */
+    private val proactiveTaskIds = LinkedHashSet<String>()
+    /** Server task_id (task.updated.delegation_id) -> local proactive task id. */
+    private val boundProactiveServerIds = HashMap<String, String>()
+    /** Continuation response.create event_id -> originating proactive task id. */
+    private val proactiveCreateAlias = HashMap<String, String>()
+    private var activeProactiveId: String? = null
+    /** Tasks whose current round saw a function_call via output_item.done (output may be empty later). */
+    private val sawCallForTask = HashSet<String>()
     @Volatile private var serverSessionId: String? = null
     private var lastError: LiveError? = null
     private var allowSilence = false
@@ -131,6 +149,15 @@ class LiveController(
         }
         val cfg = settings.config.value
         val key = settings.apiKey.value.trim()
+        // Every attempt gets a fresh diagnostic id before any preflight check, so even a
+        // rejected connection can be correlated with its own log lines.
+        trace = Diag.newTrace()
+        conn = Diag.newConn()
+        _state.update { it.copy(trace = trace, connId = conn) }
+        if (key.isNotBlank() && key.any { it.code !in 0x21..0x7e }) {
+            showPreflightError("API Key 格式无效", "API Key 只能包含 ASCII 可见字符，请检查是否粘贴了中文、全角字符或换行。", "invalid_key")
+            return
+        }
         val endpointError = Endpoints.validateOverride(cfg.endpointOverride)
         val validation = SessionUpdateBuilder.validate(
             cfg, key.isNotBlank(), Platform.hasArmAbi, endpointError == null, Platform.abis.joinToString("/"),
@@ -145,22 +172,33 @@ class LiveController(
             showPreflightError("连接前检查未通过", validation.errors.joinToString("\n"), "config_invalid")
             return
         }
-        if (validation.warnings.isNotEmpty()) Diag.warn("config", "config.warnings", "配置提醒：${validation.warnings.joinToString("；")}")
+        if (validation.warnings.isNotEmpty()) Diag.warn("config", "config.warnings", "配置提醒：${validation.warnings.joinToString("；")}", trace = trace, conn = conn)
         startSession(cfg, key, micGranted)
     }
 
+    /**
+     * Start an offline demo session without overwriting the persisted transport choice
+     * (the landing "离线演示" shortcut). The next regular connect still uses the saved config.
+     */
+    fun connectDemo() {
+        if (_state.value.active) return
+        trace = Diag.newTrace()
+        conn = Diag.newConn()
+        _state.update { it.copy(trace = trace, connId = conn) }
+        startSession(settings.config.value.copy(transport = TransportKind.DEMO), settings.apiKey.value.trim(), true)
+    }
+
     private fun showPreflightError(title: String, message: String, code: String) {
-        Diag.error("session", "connect.preflight_failed", "$title：$message", err = JsonValue.of("code" to code))
-        _state.update { it.copy(error = LiveError(title, message, code = code, trace = it.trace, recoverable = true), statusMessage = title) }
+        Diag.error("session", "connect.preflight_failed", "$title：$message", trace = trace, conn = conn, err = JsonValue.of("code" to code))
+        _state.update { it.copy(error = LiveError(title, message, code = code, trace = trace, recoverable = true), statusMessage = title) }
     }
 
     private fun startSession(cfg: AppConfig, key: String, micGranted: Boolean) {
         config = cfg
         apiKey = key
-        trace = Diag.newTrace()
-        conn = Diag.newConn()
         allowSilence = cfg.transport == TransportKind.WEBSOCKET && !micGranted
         resetForConnection()
+        generation += 1
         startedAtWall = System.currentTimeMillis()
         startedAtMono = mono()
         _state.value = LiveUiState(
@@ -169,7 +207,8 @@ class LiveController(
             trace = trace, connId = conn, region = cfg.region, transport = cfg.transport,
             modelVariant = cfg.modelVariant, voice = cfg.voice, delegation = cfg.delegation,
             isDemo = cfg.transport == TransportKind.DEMO, historyContext = cfg.history,
-            micState = if (cfg.transport == TransportKind.DEMO) MicState.TEXT_ONLY else if (allowSilence) MicState.TEXT_ONLY else MicState.IDLE,
+            frontTools = cfg.frontTools, sessionPricing = Pricing.snapshot(cfg, cfg.region),
+            micState = if (cfg.transport == TransportKind.DEMO) MicState.ACTIVE else if (allowSilence) MicState.TEXT_ONLY else MicState.IDLE,
             statusMessage = "正在连接…",
         )
         Diag.info("session", "connect.start", "开始连接 · ${cfg.transport.label} · ${cfg.region.label} · ${cfg.delegation.label}", trace = trace, conn = conn, data = SessionUpdateBuilder.summary(cfg).merging(JsonValue.of("allow_silence" to allowSilence, "mic_granted" to micGranted)))
@@ -191,6 +230,7 @@ class LiveController(
             toolContext = { toolContext() },
             trace = trace,
             allowedBackendTools = { config.backendTools },
+            allowedFrontTools = { config.frontTools },
         )
         when (cfg.transport) {
             TransportKind.DEMO -> startDemo()
@@ -200,6 +240,7 @@ class LiveController(
 
     private fun resetForConnection() {
         configured = false
+        updateSent = false
         mediaReady = false
         finalized = false
         closing = false
@@ -218,12 +259,19 @@ class LiveController(
         configTimeout?.cancel(); configTimeout = null
         closeTimeout?.cancel(); closeTimeout = null
         voiceTimeout?.cancel(); voiceTimeout = null
+        muteTimeout?.cancel(); muteTimeout = null
+        prepareJob?.cancel(); prepareJob = null
         seenEventIds.clear()
         pendingRequests.clear()
         countedToolCalls.clear()
+        localResponseCreateIds.clear()
+        proactiveTaskIds.clear()
+        boundProactiveServerIds.clear()
+        proactiveCreateAlias.clear()
+        activeProactiveId = null
+        sawCallForTask.clear()
         audioSeq = 0
         lastUsageDraftMono = 0
-        lastError = null
         aoqMirrorNoted = false
     }
 
@@ -245,15 +293,23 @@ class LiveController(
             failPreflight("服务地址无效", it.message ?: "无法生成 WebSocket 地址", "endpoint")
             return
         }
-        val socket = ControlSocket(
-            url = url, apiKey = apiKey, trace = trace, conn = conn,
-            onOpen = { post { onSocketOpen() } },
-            onMessage = { json -> onSocketMessage(json) },
-            onClosed = { code, reason -> post { onSocketClosed(code, reason) } },
-            onFailure = { t, response -> post { onSocketFailure(t, response) } },
+        val myGen = generation
+        val myTrace = trace
+        val myConn = conn
+        lateinit var sock: ControlSocket
+        sock = ControlSocket(
+            url = url, apiKey = apiKey, trace = myTrace, conn = myConn,
+            onOpen = { post { if (myGen == generation && socket === sock) onSocketOpen(myGen, sock) } },
+            onMessage = { json -> if (myGen == generation) onSocketMessage(json) },
+            onClosed = { code, reason -> post { if (myGen == generation && socket === sock) onSocketClosed(code, reason) } },
+            onFailure = { t, response -> post { if (myGen == generation && socket === sock) onSocketFailure(t, response) } },
         )
-        this.socket = socket
-        socket.connect()
+        this.socket = sock
+        val sent = runCatching { sock.connect() }
+        if (sent.isFailure) {
+            val t = sent.exceptionOrNull() ?: RuntimeException("无法创建连接")
+            onSocketFailure(t, null)
+        }
     }
 
     private fun failPreflight(title: String, message: String, code: String) {
@@ -262,38 +318,45 @@ class LiveController(
         _state.update { it.copy(phase = LivePhase.ERROR, error = LiveError(title, message, code = code, trace = trace, recoverable = true), statusMessage = message) }
     }
 
-    private fun onSocketOpen() {
-        if (closing || finalized) return
+    private fun isCurrent(gen: Int, sock: ControlSocket?): Boolean =
+        gen == generation && !closing && !finalized && (sock == null || socket === sock)
+
+    private fun onSocketOpen(myGen: Int, mySocket: ControlSocket) {
+        if (!isCurrent(myGen, mySocket)) return
         if (configured) return
         // WebRTC generates its Offer before session.update; AOQ just adds its flag.
         val cfg = config
-        scope.launch {
+        val myTrace = trace
+        val myConn = conn
+        prepareJob?.cancel()
+        prepareJob = scope.launch {
             try {
                 val extra: JsonValue? = when (cfg.transport) {
                     TransportKind.WEBSOCKET -> null
                     TransportKind.WEBRTC -> {
                         val m = WebRtcMedia(
-                            trace = trace, conn = conn,
-                            emitRaw = { ev, src -> onExternalEvent(ev, src) },
-                            onStats = { st -> _state.update { it.copy(audioStats = st, outputLevel = st.outputLevel) } },
-                            onNote = { text -> onMediaNote(text) },
+                            trace = myTrace, conn = myConn,
+                            emitRaw = { ev, src -> if (myGen == generation) onExternalEvent(ev, src) },
+                            onStats = { st -> if (myGen == generation) _state.update { it.copy(audioStats = st, outputLevel = st.outputLevel) } },
+                            onNote = { text -> if (myGen == generation) onMediaNote(text) },
                         )
                         media = m
                         m.prepare(cfg)
                     }
                     TransportKind.AOQ -> {
                         val m = AoqMedia(
-                            trace = trace, conn = conn,
-                            emitRaw = { ev, src -> onExternalEvent(ev, src) },
-                            onStats = { st -> _state.update { it.copy(audioStats = st, outputLevel = st.outputLevel) } },
-                            onNote = { text -> onMediaNote(text) },
+                            trace = myTrace, conn = myConn,
+                            emitRaw = { ev, src -> if (myGen == generation) onExternalEvent(ev, src) },
+                            onStats = { st -> if (myGen == generation) _state.update { it.copy(audioStats = st, outputLevel = st.outputLevel) } },
+                            onNote = { text -> if (myGen == generation) onMediaNote(text) },
                         )
                         media = m
                         m.prepare(cfg)
                     }
                     TransportKind.DEMO -> null
                 }
-                if (closing || finalized) return@launch
+                // A prepare() suspended across reconnect/disconnect must never touch the new session.
+                if (!isCurrent(myGen, mySocket)) return@launch
                 _state.update { it.copy(phase = LivePhase.CONFIGURING, phaseDetail = "正在发送会话配置", statusMessage = "正在配置会话…") }
                 val event = Outbound.sessionUpdate(cfg, extra)
                 pendingRequests[event["event_id"]?.string.orEmpty()] = PendingReq("session.update", mono())
@@ -301,15 +364,16 @@ class LiveController(
                     failSession("无法发送会话配置", "WebSocket 未就绪，session.update 发送失败。", "send_failed")
                     return@launch
                 }
+                updateSent = true
                 configTimeout = scope.launch {
                     delay(20_000)
-                    if (!configured && !closing && !finalized) {
+                    if (myGen == generation && !configured && !closing && !finalized) {
                         Diag.error("session", "session.updated.timeout", "等待 session.updated 超时（20 秒）", trace = trace, conn = conn)
                         failSession("配置超时", "20 秒内未收到 session.updated。请检查网络、API Key、地域与 model 配置。", "session_updated_timeout")
                     }
                 }
             } catch (t: Throwable) {
-                if (!finalized && !closing) {
+                if (isCurrent(myGen, mySocket)) {
                     Diag.error("session", "connect.prepare_failed", "准备传输/媒体失败：${t.message ?: t.javaClass.simpleName}", trace = trace, conn = conn, err = Diag.throwableError(t))
                     failSession("初始化失败", t.message ?: t.javaClass.simpleName, "prepare_failed")
                 }
@@ -342,6 +406,29 @@ class LiveController(
         post { receiveOnMain(json, source) }
     }
 
+    private fun firstOutputLatency(): Long {
+        if (readyAtMono <= 0L) return 0L
+        val now = mono()
+        return (now - readyAtMono).coerceAtLeast(0L)
+    }
+
+    private fun noteFirstOutput(source: String, startMs: Long? = null) {
+        if (firstOutputMono != null) return
+        if (readyAtMono <= 0L) return
+        firstOutputMono = mono()
+        val lat = firstOutputLatency()
+        firstOutputLatencyMs = lat
+        _state.update { it.copy(firstOutputLatencyMs = lat) }
+        val extra = LinkedHashMap<String, Any?>()
+        extra["source"] = source
+        if (startMs != null) extra["start_ms"] = startMs
+        Diag.info(
+            "session", "first_output",
+            if (source == "audio") "收到首段可听回复音频（延迟 ${lat}ms）" else "收到首段助手字幕（延迟 ${lat}ms）",
+            trace = trace, conn = conn, durMs = lat, data = JsonValue.of(*extra.entries.map { it.key to it.value }.toTypedArray()),
+        )
+    }
+
     private fun handleAudioDelta(json: JsonValue, source: String) {
         if (finalized) return
         val type = json["type"]?.string
@@ -349,13 +436,7 @@ class LiveController(
         if (source == "ws" && config.transport == TransportKind.WEBSOCKET) {
             val delta = json["delta"]?.string ?: return
             val audible = wsAudio?.enqueueBase64(delta) == true
-            if (audible && firstOutputMono == null) {
-                firstOutputMono = mono()
-                firstOutputLatencyMs = (firstOutputMono!! - readyAtMono).coerceAtLeast(0)
-                val lat = firstOutputLatencyMs ?: 0
-                _state.update { it.copy(firstOutputLatencyMs = lat) }
-                Diag.info("session", "first_output", "收到首段可听回复音频（延迟 ${lat}ms）", trace = trace, conn = conn, durMs = lat, data = JsonValue.of("source" to "audio"))
-            }
+            if (audible) noteFirstOutput("audio")
         } else if (config.transport == TransportKind.AOQ) {
             // ws_audio=true mirror: counted for diagnostics only; AOQ SDK plays the media track.
             if (!aoqMirrorNoted) {
@@ -447,6 +528,13 @@ class LiveController(
             return false
         }
         val id = event["event_id"]?.string
+        // Any response.create we send (Lab independent task or ToolRouter continuation) may be
+        // echoed back as delegation_id on response.event; remember it so the task stays local.
+        if (type == "response.create" && id != null) {
+            localResponseCreateIds.add(id)
+            val active = activeProactiveId
+            if (proactiveActive && active != null && id != active) proactiveCreateAlias[id] = active
+        }
         Diag.protocolOut(event, trace, conn, serverSessionId)
         addProtocol("TX", event, "local")
         if (demo != null) {
@@ -476,25 +564,54 @@ class LiveController(
     fun sendText(text: String) {
         val t = text.trim()
         if (t.isEmpty() || !_state.value.canText) return
-        transcript.addLocalText(Speaker.USER, t)
-        _state.update { it.copy(segments = transcript.segments()) }
+        // Offline demo replies synchronously (its captions are emitted inside sendEventOnMain),
+        // so the user bubble must be placed before the reply to keep start_ms order correct.
+        val demoMode = config.transport == TransportKind.DEMO
+        if (demoMode) {
+            transcript.addLocalText(Speaker.USER, t)
+            _state.update { it.copy(segments = transcript.segments()) }
+        }
+        val ok = sendEventOnMain(Outbound.itemCreateText(t))
+        if (!ok) {
+            addMark("文字消息发送失败，请重试", "error")
+            Diag.warn("session", "text.send_failed", "用户文字消息发送失败（${t.length} 字）", trace = trace, conn = conn, sid = serverSessionId)
+            return
+        }
+        if (!demoMode) {
+            transcript.addLocalText(Speaker.USER, t)
+            _state.update { it.copy(segments = transcript.segments()) }
+        }
         addMark("已发送文字消息", "info")
         if (_state.value.standby) addMark("待机中已发送文字，唤醒后由服务端处理", "standby")
-        val ok = sendEventOnMain(Outbound.itemCreateText(t))
-        if (!ok) addMark("文字消息发送失败", "error")
-        Diag.info("session", "text.sent", "已发送用户文字消息（${t.length} 字，无单独回执）", trace = trace, conn = conn, sid = serverSessionId)
+        Diag.info("session", "text.sent", "已发送用户文字消息（${t.length} 字，无单独回执）", trace = trace, conn = conn, sid = serverSessionId, data = JsonValue.of("text" to Redactor.summarizeText(t, Diag.recordText, 200)))
     }
 
-    fun sendCommentaryText(text: String) {
+    /** Returns true only when commentary.append was actually handed to the transport. */
+    fun sendCommentaryText(text: String): Boolean {
         val t = text.trim()
-        if (t.isEmpty() || !_state.value.canText) return
-        transcript.addLocalText(Speaker.USER, t)
-        _state.update { it.copy(segments = transcript.segments()) }
-        val event = Outbound.commentaryAppend(null, t)
-        if (sendEventOnMain(event)) {
-            addMark("已通过 commentary.append 发送用户文本", "info")
-            Diag.info("session", "text.commentary_sent", "已通过 session.commentary.append 发送用户文本", trace = trace, conn = conn, sid = serverSessionId)
+        if (t.isEmpty() || !_state.value.canText) return false
+        val demoMode = config.transport == TransportKind.DEMO
+        if (demoMode) {
+            transcript.addLocalText(Speaker.USER, t)
+            _state.update { it.copy(segments = transcript.segments()) }
         }
+        val event = Outbound.commentaryAppend(null, t)
+        if (!sendEventOnMain(event)) {
+            Diag.warn("session", "text.commentary_send_failed", "session.commentary.append 发送失败", trace = trace, conn = conn, sid = serverSessionId)
+            return false
+        }
+        if (!demoMode) {
+            transcript.addLocalText(Speaker.USER, t)
+            _state.update { it.copy(segments = transcript.segments()) }
+        }
+        addMark("已通过 commentary.append 发送用户文本", "info")
+        Diag.info("session", "text.commentary_sent", "已通过 session.commentary.append 发送用户文本", trace = trace, conn = conn, sid = serverSessionId, data = JsonValue.of("text" to Redactor.summarizeText(t, Diag.recordText, 200)))
+        return true
+    }
+
+    private fun cancelPendingMute() {
+        muteTimeout?.cancel(); muteTimeout = null
+        pendingMute = null
     }
 
     fun toggleMute() {
@@ -507,21 +624,50 @@ class LiveController(
         _state.update { it.copy(mutePending = true, mutePendingLabel = if (target) "静音中…" else "恢复中…", micState = if (target) MicState.MUTING else MicState.UNMUTING) }
         Diag.info("session", "audio.mute_request", if (target) "请求静音，等待服务端确认" else "请求恢复麦克风，等待服务端确认", trace = trace, conn = conn, ids = mapOf("event_id" to id))
         if (!sendEventOnMain(event)) {
-            pendingMute = null
-            _state.update { it.copy(mutePending = false, micState = if (target) MicState.ACTIVE else MicState.MUTED) }
+            cancelPendingMute()
+            _state.update { it.copy(mutePending = false, mutePendingLabel = "", micState = if (target) MicState.ACTIVE else MicState.MUTED) }
             addMark("静音请求发送失败", "error")
+            return
+        }
+        muteTimeout?.cancel()
+        muteTimeout = scope.launch {
+            delay(5_000)
+            val p = pendingMute
+            if (p != null && p.eventId == id && !finalized) {
+                pendingMute = null
+                _state.update { it.copy(mutePending = false, mutePendingLabel = "", micState = if (p.targetMuted) MicState.ACTIVE else MicState.MUTED, statusMessage = "静音请求超时，已回滚") }
+                addMark("等待静音回执超时，已回滚状态", "error")
+                Diag.warn("session", "audio.mute_timeout", "5 秒内未收到静音回执，已回滚 UI 状态", trace = trace, conn = conn, ids = mapOf("event_id" to id))
+            }
         }
     }
 
-    fun switchVoice(voiceId: String) {
+    /**
+     * Returns true when a voice-only session.update was sent (offline demo hot switch).
+     * For real transports the service rejects changing session.voice mid-session, so the
+     * voice is saved for the next connection and false is returned.
+     */
+    fun switchVoice(voiceId: String): Boolean {
         val v = voiceId.trim()
-        if (v.isEmpty()) return
-        if (!_state.value.active || _state.value.phase == LivePhase.CLOSING) {
+        if (v.isEmpty()) return false
+        val st = _state.value
+        if (!st.active) {
             settings.update { it.copy(voice = v) }
             _state.update { it.copy(voice = v) }
-            return
+            return false
         }
-        if (pendingVoice != null) return
+        if (pendingVoice != null) return true
+        val livePhase = st.phase == LivePhase.LIVE || st.phase == LivePhase.PAUSED
+        if (config.transport != TransportKind.DEMO || !livePhase) {
+            // Only the offline demo accepts a voice-only session.update while connected.
+            settings.update { it.copy(voice = v) }
+            val current = st.voice.ifBlank { config.voice }
+            val msg = "已为下次连接保存音色 ${Voices.display(v)}；当前会话保持 ${Voices.display(current)}"
+            _state.update { it.copy(statusMessage = msg) }
+            addMark(msg, "info")
+            Diag.info("session", "voice.next_connection", "已保存音色到下次连接（当前会话保持 ${current}）", trace = trace, conn = conn, sid = serverSessionId, data = JsonValue.of("next_voice" to v, "session_voice" to current))
+            return false
+        }
         val event = Outbound.voiceUpdate(v)
         val id = event["event_id"]?.string.orEmpty()
         pendingVoice = PendingVoice(v, id)
@@ -532,7 +678,7 @@ class LiveController(
             pendingVoice = null
             _state.update { it.copy(pendingVoice = null, statusMessage = "音色切换发送失败") }
             addMark("音色切换发送失败", "error")
-            return
+            return true
         }
         voiceTimeout?.cancel()
         voiceTimeout = scope.launch {
@@ -544,40 +690,60 @@ class LiveController(
                 Diag.warn("session", "voice.switch_timeout", "等待音色切换确认超时", trace = trace, conn = conn, ids = mapOf("event_id" to id))
             }
         }
+        return true
     }
 
-    fun startBackendTask(text: String) {
+    fun startBackendTask(text: String): Boolean {
         val t = text.trim()
-        if (t.isEmpty()) return
-        if (!_state.value.canText) return
+        if (t.isEmpty()) return false
+        if (!_state.value.canText) return false
         if (config.delegation != DelegationMode.RESPONSES) {
             addMark("独立后台任务需要 Responses 模式；当前为 ${config.delegation.label}", "error")
-            return
+            return false
+        }
+        if (proactiveActive) {
+            addMark("已有独立后台任务正在运行，请等待完成后再启动", "error")
+            return false
         }
         val item = Outbound.responseItemCreateText(t)
         val create = Outbound.responseCreate()
         if (!sendEventOnMain(item)) {
             addMark("后台任务输入发送失败", "error")
-            return
+            return false
         }
+        val createId = create["event_id"]?.string.orEmpty()
         proactiveActive = true
+        activeProactiveId = createId
+        // A fresh independent task: forget previous server-id bindings so task.updated maps to it.
+        boundProactiveServerIds.clear()
+        proactiveCreateAlias.clear()
+        proactiveTaskIds.add(createId)
         addMark("已启动独立后台任务，等待 response.event", "info")
         Diag.info("session", "backend.proactive_start", "已发送 response.item.create + response.create 启动独立后台任务", trace = trace, conn = conn, sid = serverSessionId, data = JsonValue.of("chars" to t.length))
         if (!sendEventOnMain(create)) {
             proactiveActive = false
+            activeProactiveId = null
             addMark("后台任务 response.create 发送失败", "error")
+            return false
         }
         proactiveTimeout?.cancel()
         proactiveTimeout = scope.launch {
             delay(90_000)
-            if (proactiveActive && !finalized) {
+            if (proactiveActive && !finalized && activeProactiveId == createId) {
                 proactiveActive = false
-                Diag.warn("session", "backend.proactive_timeout", "独立后台任务 90 秒未完成，停止主动任务关联", trace = trace, conn = conn)
+                activeProactiveId = null
+                updateBackendTask(createId) { it.copy(state = BackendTaskState.FAILED, error = "90 秒内未完成", note = "独立后台任务超时", updatedAt = System.currentTimeMillis()) }
+                addMark("独立后台任务 90 秒未完成，已停止等待", "error")
+                Diag.warn("session", "backend.proactive_timeout", "独立后台任务 90 秒未完成，停止主动任务关联", trace = trace, conn = conn, ids = mapOf("response_id" to createId))
             }
         }
+        return true
     }
 
-    fun dismissError() = _state.update { it.copy(error = null) }
+    fun dismissError() {
+        lastError = null
+        _state.update { it.copy(error = null) }
+    }
 
     fun clearProtocolLog() = _state.update { it.copy(protocolLog = emptyList()) }
 
@@ -603,7 +769,8 @@ class LiveController(
             phase = LivePhase.IDLE,
             region = cfg.region, transport = cfg.transport, modelVariant = cfg.modelVariant,
             voice = cfg.voice, delegation = cfg.delegation, isDemo = cfg.transport == TransportKind.DEMO,
-            historyContext = cfg.history, micState = if (cfg.transport == TransportKind.DEMO) MicState.TEXT_ONLY else MicState.IDLE,
+            historyContext = cfg.history, frontTools = cfg.frontTools,
+            micState = if (cfg.transport == TransportKind.DEMO) MicState.ACTIVE else MicState.IDLE,
         )
     }
 
@@ -614,13 +781,21 @@ class LiveController(
         val st = _state.value
         if (!st.active) return
         if (closing) return
+        beginGracefulClose(st.phase.label)
+    }
+
+    /** Stop uplink, send session.close (with the 8 s receipt timeout) whenever a server session exists. */
+    private fun beginGracefulClose(label: String) {
         closing = true
-        Diag.info("session", "close.start", "开始关闭会话（${st.phase.label}）", trace = trace, conn = conn, sid = serverSessionId)
-        _state.update { it.copy(phase = LivePhase.CLOSING, phaseDetail = "正在结束会话并等待最终用量", statusMessage = "正在结束会话…", mutePending = false) }
-        pendingMute = null
+        Diag.info("session", "close.start", "开始关闭会话（$label）", trace = trace, conn = conn, sid = serverSessionId)
+        _state.update { it.copy(phase = LivePhase.CLOSING, phaseDetail = "正在结束会话并等待最终用量", statusMessage = "正在结束会话…", mutePending = false, mutePendingLabel = "", pendingVoice = null) }
+        cancelPendingMute()
+        voiceTimeout?.cancel(); voiceTimeout = null
+        pendingVoice = null
         stopUplinkOnly()
-        if (st.phase == LivePhase.CONNECTING || st.phase == LivePhase.CONFIGURING || st.phase == LivePhase.NEGOTIATING) {
-            // Not configured yet: no reliable close receipt, just tear down.
+        // Only a session whose first session.update was never sent can be dropped locally;
+        // CONFIGURING / NEGOTIATING sessions already exist on the server and must close politely.
+        if (!configured && !updateSent) {
             forceClose("local_force")
             return
         }
@@ -630,6 +805,10 @@ class LiveController(
             forceClose("local_force")
             return
         }
+        armCloseTimeout()
+    }
+
+    private fun armCloseTimeout() {
         closeTimeout?.cancel()
         closeTimeout = scope.launch {
             delay(8_000)
@@ -661,11 +840,24 @@ class LiveController(
         lastError = err
         counters.errors++
         Diag.error("session", "session.failed", "$title：$message", trace = trace, conn = conn, sid = serverSessionId, err = JsonValue.of("code" to code))
-        _state.update { it.copy(phase = LivePhase.ERROR, error = err, statusMessage = title) }
+        _state.update { it.copy(phase = LivePhase.CLOSING, error = err, statusMessage = title, mutePending = false) }
         closing = true
+        cancelPendingMute()
         stopUplinkOnly()
-        socket?.close()
-        finalizeSession(confirmed = false, reason = code)
+        if (!configured && !updateSent) {
+            socket?.close()
+            finalizeSession(confirmed = false, reason = code)
+            return
+        }
+        // The server session already exists: try the close handshake so final usage can be confirmed.
+        val event = Outbound.sessionClose()
+        closeEventId = event["event_id"]?.string
+        if (!sendEventOnMain(event)) {
+            socket?.close()
+            finalizeSession(confirmed = false, reason = code)
+            return
+        }
+        armCloseTimeout()
     }
 
     // MARK: - Inbound routing
@@ -774,7 +966,8 @@ class LiveController(
                     failSession("媒体未初始化", "缺少媒体实现，无法继续。", "media_missing")
                     return
                 }
-                m.onSessionUpdated(s, onReady = { post { markReady() } }, onError = { msg -> post { failSession("媒体连接失败", msg, "media_failed") } })
+                val myGen = generation
+                m.onSessionUpdated(s, onReady = { post { if (myGen == generation) markReady() } }, onError = { msg -> post { if (myGen == generation) failSession("媒体连接失败", msg, "media_failed") } })
             }
         } else {
             // Later updates: voice-only switch (or partial RTC/AOQ updates).
@@ -837,7 +1030,8 @@ class LiveController(
                 _state.update { it.copy(phase = LivePhase.LIVE, statusMessage = "媒体连接已就绪，正在通话", micState = MicState.ACTIVE) }
             }
             TransportKind.DEMO -> {
-                _state.update { it.copy(phase = LivePhase.LIVE, statusMessage = "离线演示已就绪（模拟事件，无真实语音）", micState = MicState.TEXT_ONLY) }
+                // Demo has no microphone but supports simulated mute/unmute receipts.
+                _state.update { it.copy(phase = LivePhase.LIVE, statusMessage = "离线演示已就绪（模拟事件，无真实语音）", micState = MicState.ACTIVE) }
                 demo?.startAudio()
             }
         }
@@ -856,7 +1050,11 @@ class LiveController(
     }
 
     private fun onResumed(event: JsonValue) {
-        val st = _state.value
+        if (finalized) return
+        if (_state.value.phase != LivePhase.PAUSED) {
+            Diag.debug("session", "session.resumed_ignored", "非待机状态下收到 session.resumed，忽略", trace = trace, conn = conn)
+            return
+        }
         _state.update { it.copy(phase = LivePhase.LIVE, standby = false, statusMessage = "已从待机唤醒") }
         addMark("检测到语音，已从待机恢复", "success")
         Diag.info("session", "session.resumed", "已从待机恢复；被延迟的回执会按受理顺序补发", trace = trace, conn = conn, sid = serverSessionId)
@@ -874,6 +1072,7 @@ class LiveController(
             Diag.debug("session", "audio.mute_mismatch", "静音回执 client_event_id 不匹配：$clientId", trace = trace, conn = conn)
             return
         }
+        muteTimeout?.cancel(); muteTimeout = null
         pendingMute = null
         when (config.transport) {
             TransportKind.WEBSOCKET -> wsAudio?.onMuteAck(muted)
@@ -892,11 +1091,7 @@ class LiveController(
         val start = event["start_ms"]?.long ?: 0L
         val end = event["end_ms"]?.long ?: start
         val seg = transcript.addDelta(speaker, delta, start, end)
-        if (speaker == Speaker.ASSISTANT && firstOutputMono == null) {
-            firstOutputMono = mono()
-            firstOutputLatencyMs = (firstOutputMono!! - readyAtMono).coerceAtLeast(0)
-            Diag.info("session", "first_output", "收到首段助手字幕（延迟 ${firstOutputLatencyMs}ms）", trace = trace, conn = conn, durMs = firstOutputLatencyMs, data = JsonValue.of("source" to "transcript", "start_ms" to start))
-        }
+        if (speaker == Speaker.ASSISTANT) noteFirstOutput("transcript", start)
         _state.update { it.copy(segments = transcript.segments(), firstOutputLatencyMs = firstOutputLatencyMs ?: it.firstOutputLatencyMs) }
         Diag.debug("session", "transcript.delta", "${if (speaker == Speaker.USER) "用户" else "助手"}字幕增量 ${delta.length} 字（start=${start}ms）", trace = trace, conn = conn, ids = mapOf("event_id" to event["event_id"]?.string.orEmpty()), data = JsonValue.of("speaker" to speaker.key, "start_ms" to start, "end_ms" to end, "revision" to seg.revision))
     }
@@ -924,15 +1119,17 @@ class LiveController(
     private fun onClosed(event: JsonValue) {
         if (finalized) return
         closeTimeout?.cancel(); closeTimeout = null
-        val hadUsage = event["usage"] != null
-        usage.onClosed(event)
+        configTimeout?.cancel(); configTimeout = null
+        // Only a usage object with numeric fields counts as final usage; JSON null / {} falls back to the last snapshot.
+        val hadUsage = usage.onClosed(event)
         serverSessionId = usage.sessionId ?: serverSessionId
         val reason = event["reason"]?.string ?: "unknown"
         val u = usage.display()
-        Diag.info("session", "session.closed", "会话已关闭：reason=$reason，最终活跃 ${fmt(u.activeSeconds)}s / 待机 ${fmt(u.pausedSeconds)}s / 总 ${fmt(u.totalSeconds)}s${if (!hadUsage) "（未携带 usage，使用最后快照）" else ""}", trace = trace, conn = conn, sid = serverSessionId, data = JsonValue.of("reason" to reason, "had_usage" to hadUsage, "usage" to u.toJson(), "backend" to usage.backend().toJson()))
+        Diag.info("session", "session.closed", "会话已关闭：reason=$reason，最终活跃 ${fmt(u.activeSeconds)}s / 待机 ${fmt(u.pausedSeconds)}s / 总 ${fmt(u.totalSeconds)}s${if (!hadUsage) "（未携带有效 usage，使用最后快照）" else ""}", trace = trace, conn = conn, sid = serverSessionId, data = JsonValue.of("reason" to reason, "had_usage" to hadUsage, "usage" to u.toJson(), "backend" to usage.backend().toJson()))
         if (reason != "close_requested") {
             val msg = ErrorMapper.fromCloseReason(reason)
-            if (msg != null && lastError == null) {
+            if (msg != null) {
+                // A server-side close reason supersedes any earlier recoverable error stored for the banner.
                 lastError = LiveError(
                     title = when (reason) { "content" -> "内容安全关闭"; "expired" -> "会话超时关闭"; "remote_hangup" -> "服务端挂断"; "error" -> "服务端错误关闭"; "connection_lost" -> "连接中断"; else -> "会话关闭" },
                     message = msg, code = reason, trace = trace, recoverable = false, raw = event,
@@ -957,7 +1154,7 @@ class LiveController(
         }
         if (reqId != null && pendingMute?.eventId == reqId) {
             val wasTarget = pendingMute?.targetMuted == true
-            pendingMute = null
+            cancelPendingMute()
             _state.update { it.copy(mutePending = false, mutePendingLabel = "", micState = if (wasTarget) MicState.ACTIVE else MicState.MUTED) }
             addMark("静音切换被服务端拒绝，UI 已回滚", "error")
         }
@@ -969,19 +1166,22 @@ class LiveController(
         }
         pendingRequests.remove(reqId)
         lastError = err
-        _state.update { it.copy(error = err, statusMessage = err.title) }
-        addMark("${err.title}（${err.code ?: "error"}）", "error")
         if (!err.recoverable) {
-            // Fatal errors are normally followed by session.closed(reason=error); keep a safety timeout
-            // so a missing close receipt still yields usage and releases the socket.
+            // Fatal errors are normally followed by session.closed(reason=error); immediately leave
+            // text/active controls (phase CLOSING) and keep an 8 s safety timeout so a missing close
+            // receipt still yields usage and releases the socket.
             closing = true
+            configTimeout?.cancel(); configTimeout = null
+            cancelPendingMute()
+            pendingVoice = null
+            voiceTimeout?.cancel(); voiceTimeout = null
             stopUplinkOnly()
-            if (closeTimeout == null) {
-                closeTimeout = scope.launch {
-                    delay(8_000)
-                    if (!finalized) finalizeSession(confirmed = false, reason = "error_timeout")
-                }
-            }
+            _state.update { it.copy(phase = LivePhase.CLOSING, phaseDetail = "服务端返回致命错误，等待关闭", error = err, statusMessage = err.title, mutePending = false, mutePendingLabel = "", pendingVoice = null) }
+            addMark("${err.title}（${err.code ?: "error"}）", "error")
+            if (closeTimeout == null) armCloseTimeout()
+        } else {
+            _state.update { it.copy(error = err, statusMessage = err.title) }
+            addMark("${err.title}（${err.code ?: "error"}）", "error")
         }
     }
 
@@ -1002,7 +1202,7 @@ class LiveController(
                         val summary = event["summary"]?.string.orEmpty().ifBlank { "后台委派任务" }
                         ensureBackendTask(id, auto = true, title = summary, note = "服务端已创建委派")
                         addMark("后台委派已创建：$summary", "info")
-                        Diag.info("delegation", "delegation.responses_created", "Responses 自动委派已创建：$summary", trace = trace, conn = conn, sid = serverSessionId, ids = mapOf("delegation_id" to id))
+                        Diag.info("delegation", "delegation.responses_created", "Responses 自动委派已创建（${summary.length} 字）", trace = trace, conn = conn, sid = serverSessionId, ids = mapOf("delegation_id" to id), data = JsonValue.of("summary" to Redactor.summarizeText(summary, Diag.recordText, 200)))
                     }
                     else -> {
                         val id = event["delegation_id"]?.string.orEmpty()
@@ -1030,9 +1230,11 @@ class LiveController(
     }
 
     private fun onToolCall(view: ToolCallView) {
-        if (!countedToolCalls.add(view.id)) {
+        // Front and backend call ids live in separate namespaces on the server.
+        val key = "${view.source}:${view.id}"
+        if (!countedToolCalls.add(key)) {
             // Update the existing row in place.
-            _state.update { st -> st.copy(toolCalls = st.toolCalls.map { if (it.id == view.id) view else it }) }
+            _state.update { st -> st.copy(toolCalls = st.toolCalls.map { if (it.source == view.source && it.id == view.id) view else it }) }
             return
         }
         if (view.source == "front") counters.frontToolCalls++ else if (view.status != ToolCallStatus.IGNORED) counters.backendToolCalls++
@@ -1052,14 +1254,42 @@ class LiveController(
         return "anon_${outer["event_id"]?.string ?: "doc"}"
     }
 
+    /** Maps a task.updated with a server-generated task id onto the local independent task, if any. */
+    private fun resolveProactiveTask(serverId: String?): String? {
+        if (serverId.isNullOrBlank()) return null
+        if (_state.value.backendTasks.any { it.id == serverId }) return null
+        boundProactiveServerIds[serverId]?.let { bound -> return bound }
+        // The server often sends task.updated(running, task_xxx) BEFORE the first response.event of
+        // our independent task, so its card may not exist yet: bind it to the active create id.
+        val active = activeProactiveId
+        if (proactiveActive && active != null) {
+            boundProactiveServerIds[serverId] = active
+            return active
+        }
+        val boundLocalIds = boundProactiveServerIds.values.toSet()
+        val local = _state.value.backendTasks.lastOrNull { it.id in proactiveTaskIds && it.id !in boundLocalIds } ?: return null
+        boundProactiveServerIds[serverId] = local.id
+        return local.id
+    }
+
     private fun onResponseEvent(outer: JsonValue) {
         val inner = outer["event"] ?: return
         val type = inner["type"]?.string.orEmpty()
         val response = inner["response"]
         val responseId = responseIdOf(outer, inner)
         val delegationId = outer["delegation_id"]?.string?.takeIf { it.isNotBlank() }
-        val auto = delegationId != null
-        val taskId = delegationId ?: responseId
+        // The service may echo our own response.create event_id as delegation_id on events of an
+        // independent task; those must stay local ("独立后台任务") rather than become auto delegations.
+        val proactiveByCreateId = delegationId != null && delegationId in localResponseCreateIds
+        val mappedServerTaskId = if (type == "task.updated" && delegationId != null && !proactiveByCreateId) resolveProactiveTask(delegationId) else null
+        val localProactive = proactiveByCreateId || mappedServerTaskId != null || (delegationId == null && activeProactiveId != null)
+        val auto = delegationId != null && !localProactive
+        // All rounds of an independent task share one stable card id (including continuation rounds).
+        val aliasedTaskId = delegationId?.let { proactiveCreateAlias[it] }
+        val ap = activeProactiveId
+        val taskId: String = mappedServerTaskId
+            ?: aliasedTaskId
+            ?: (if (localProactive && ap != null) ap else (delegationId ?: ap ?: responseId))
         val tokenRecorded = usage.onResponseEvent(outer)
         if (tokenRecorded) {
             val backend = usage.backend()
@@ -1082,6 +1312,8 @@ class LiveController(
                         updateBackendTask(taskId) { it.copy(note = "后台正在等待用户补充信息（平台处理）") }
                         addMark("后台请求用户补充信息（request_user_input 由平台处理）", "info")
                     } else {
+                        // Real service often sends response.completed.output=[]; remember calls seen via output_item.done.
+                        sawCallForTask.add(taskId)
                         updateBackendTask(taskId) { it.copy(note = "后台调用工具：$name") }
                     }
                 }
@@ -1091,17 +1323,25 @@ class LiveController(
                 ensureBackendTask(taskId, auto, if (auto) "后台委派任务" else "独立后台任务")
                 if (status == "completed") {
                     updateBackendTask(taskId) { it.copy(state = BackendTaskState.COMPLETED, note = "任务已完成（task.updated）", updatedAt = System.currentTimeMillis()) }
-                    if (!auto) proactiveActive = false
+                    sawCallForTask.remove(taskId)
+                    if (!auto) {
+                        proactiveActive = false
+                        proactiveTimeout?.cancel(); proactiveTimeout = null
+                        if (activeProactiveId == taskId) activeProactiveId = null
+                    }
+                    tools?.finishTask(taskId)
                     addMark("后台任务已完成", "success")
-                    Diag.info("session", "backend.task_completed", "后台任务完成（task.updated completed）", trace = trace, conn = conn, sid = serverSessionId, ids = mapOf("delegation_id" to (delegationId ?: ""), "response_id" to responseId))
+                    Diag.info("session", "backend.task_completed", "后台任务完成（task.updated completed）", trace = trace, conn = conn, sid = serverSessionId, ids = mapOf("delegation_id" to (delegationId ?: ""), "response_id" to responseId, "local_task_id" to taskId))
                 } else {
-                    updateBackendTask(taskId) { it.copy(note = "任务状态：${status.ifBlank { "未知" }}") }
+                    updateBackendTask(taskId) { if (it.state == BackendTaskState.RUNNING) it.copy(note = "任务状态：${status.ifBlank { "未知" }}") else it }
                 }
             }
             "response.completed" -> {
                 ensureBackendTask(taskId, auto, if (auto) "后台委派任务" else "独立后台任务")
                 val output = response?.get("output")?.array.orEmpty()
-                val hasCalls = output.any { it["type"]?.string == "function_call" }
+                val outputCalls = output.any { it["type"]?.string == "function_call" }
+                // output is often [] on the real service; combine with calls observed via output_item.done.
+                val hasCalls = outputCalls || sawCallForTask.remove(taskId) == true
                 if (auto) {
                     updateBackendTask(taskId) { it.copy(note = if (hasCalls) "一轮推理结束，正在处理工具结果" else "一轮推理结束，等待 task.updated") }
                 } else if (hasCalls) {
@@ -1112,21 +1352,29 @@ class LiveController(
                     proactiveTimeout?.cancel(); proactiveTimeout = null
                     addMark("独立后台任务已完成", "success")
                 }
-                Diag.info("session", "backend.response_completed", "后台一轮推理结束（auto=$auto, calls=$hasCalls）", trace = trace, conn = conn, sid = serverSessionId, ids = mapOf("delegation_id" to (delegationId ?: ""), "response_id" to responseId))
+                Diag.info("session", "backend.response_completed", "后台一轮推理结束（auto=$auto, calls=$hasCalls）", trace = trace, conn = conn, sid = serverSessionId, ids = mapOf("delegation_id" to (delegationId ?: ""), "response_id" to responseId, "local_task_id" to taskId))
             }
             "response.failed" -> {
                 ensureBackendTask(taskId, auto, if (auto) "后台委派任务" else "独立后台任务")
                 val errObj = response?.get("error")
                 val msg = errObj?.get("message")?.string ?: errObj?.string ?: "后台响应失败"
                 updateBackendTask(taskId) { it.copy(state = BackendTaskState.FAILED, error = msg, note = "response.failed", updatedAt = System.currentTimeMillis()) }
-                if (!auto) proactiveActive = false
+                if (!auto) {
+                    proactiveActive = false
+                    proactiveTimeout?.cancel(); proactiveTimeout = null
+                    if (activeProactiveId == taskId) activeProactiveId = null
+                }
                 addMark("后台任务失败：$msg", "error")
                 Diag.warn("session", "backend.failed", "后台响应失败：$msg", trace = trace, conn = conn, sid = serverSessionId, ids = mapOf("delegation_id" to (delegationId ?: ""), "response_id" to responseId), err = errObj)
             }
             "response.incomplete" -> {
                 ensureBackendTask(taskId, auto, if (auto) "后台委派任务" else "独立后台任务")
                 updateBackendTask(taskId) { it.copy(state = BackendTaskState.FAILED, error = "响应提前结束", note = "response.incomplete", updatedAt = System.currentTimeMillis()) }
-                if (!auto) proactiveActive = false
+                if (!auto) {
+                    proactiveActive = false
+                    proactiveTimeout?.cancel(); proactiveTimeout = null
+                    if (activeProactiveId == taskId) activeProactiveId = null
+                }
                 addMark("后台响应提前结束（incomplete）", "error")
                 Diag.warn("session", "backend.incomplete", "后台响应提前结束（response.incomplete）", trace = trace, conn = conn, sid = serverSessionId, ids = mapOf("delegation_id" to (delegationId ?: ""), "response_id" to responseId))
             }
@@ -1259,6 +1507,9 @@ class LiveController(
         closeTimeout?.cancel(); closeTimeout = null
         voiceTimeout?.cancel(); voiceTimeout = null
         proactiveTimeout?.cancel(); proactiveTimeout = null
+        muteTimeout?.cancel(); muteTimeout = null
+        prepareJob?.cancel(); prepareJob = null
+        pendingMute = null
         if (!confirmed) usage.markUnconfirmed(reason)
         val base = buildRecord(confirmed, reason) ?: UsageRecord(
             id = conn.ifEmpty { UUID.randomUUID().toString().take(16) }, trace = trace, conn = conn, sid = serverSessionId,
@@ -1294,24 +1545,28 @@ class LiveController(
         }
         // Close user-facing state before tearing down audio.
         val closeReason = reason
+        // Prefer the currently displayed error (e.g. fatal server error); a dismissed recoverable
+        // error was cleared from lastError by dismissError() and must not reappear on the closed page.
         val finalError = error ?: _state.value.error ?: lastError
-        val finalPhase = if (finalError != null) LivePhase.CLOSED else LivePhase.CLOSED
         _state.update { st ->
             st.copy(
-                phase = finalPhase,
+                phase = LivePhase.CLOSED,
                 phaseDetail = if (confirmed) "会话已正常结束" else "会话结束（用量未确认）",
                 statusMessage = if (confirmed) "会话已结束" else "会话结束，最终用量未确认",
-                micState = MicState.IDLE, micLevel = 0f, playing = false, outputLevel = 0f,
-                mutePending = false, standby = false, closeReason = closeReason,
+                micState = MicState.IDLE, micLevel = 0f, playing = false, outputLevel = 0f, muted = false,
+                mutePending = false, mutePendingLabel = "", standby = false, closeReason = closeReason,
                 usage = u, backendUsage = usage.backend(), usageFinal = confirmedWithUsage,
                 usageUnconfirmed = !confirmedWithUsage, error = finalError, lastRecordId = if (shouldPersist) base.id else null,
                 pendingVoice = null,
             )
         }
+        runCatching { LiveCallService.stop(Platform.context) }
         cleanupAfterClose()
     }
 
     private fun cleanupAfterClose() {
+        prepareJob?.cancel(); prepareJob = null
+        muteTimeout?.cancel(); muteTimeout = null
         runCatching { wsAudio?.stop() }
         wsAudio = null
         runCatching { media?.close() }

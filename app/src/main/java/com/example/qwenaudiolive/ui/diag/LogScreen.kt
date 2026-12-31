@@ -5,10 +5,13 @@ import android.app.TimePickerDialog
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
@@ -129,7 +132,7 @@ fun LogScreen(graph: AppGraph, initialTrace: String?, onClose: () -> Unit) {
         }
     }
 
-    Column(Modifier.fillMaxSize().background(Theme.Surface.background).statusBarsPadding().navigationBarsPadding()) {
+    Column(Modifier.fillMaxSize().background(Theme.Surface.background).statusBarsPadding().navigationBarsPadding().imePadding()) {
         Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 12.dp, top = 8.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconCircleButton(Icons.Rounded.ArrowBack, "返回", onClose)
             Spacer(Modifier.width(8.dp))
@@ -168,7 +171,8 @@ fun LogScreen(graph: AppGraph, initialTrace: String?, onClose: () -> Unit) {
             }
         }
         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            // Five range chips overflow narrow (360dp) screens; scroll horizontally so "自定义" stays reachable.
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 for (r in LogRange.entries) {
                     val on = r == range
                     Box(
@@ -233,7 +237,7 @@ fun LogScreen(graph: AppGraph, initialTrace: String?, onClose: () -> Unit) {
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                items(filtered, key = { "${it.at.toEpochMilli()}-${it.monoMs}-${it.event}-${it.msg.hashCode()}" }) { e ->
+                itemsIndexed(filtered, key = { idx, e -> if (e.seq > 0) logKey(e) else "old-$idx-${logKey(e)}" }) { _, e ->
                     LogRow(e, expanded = expanded == logKey(e), recordText = Diag.recordText,
                         onToggle = { expanded = if (expanded == logKey(e)) null else logKey(e) },
                         onCopy = {
@@ -252,7 +256,8 @@ fun LogScreen(graph: AppGraph, initialTrace: String?, onClose: () -> Unit) {
     }
 }
 
-private fun logKey(e: LogEntry): String = "${e.at.toEpochMilli()}-${e.monoMs}-${e.event}-${e.msg.hashCode()}"
+private fun logKey(e: LogEntry): String =
+    if (e.seq > 0) "${e.at.toEpochMilli()}-${e.seq}" else "${e.at.toEpochMilli()}-${e.monoMs}-${e.event}-${e.msg.hashCode()}"
 private val fullFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault())
 private fun fmtInstant(i: Instant): String = fullFmt.format(i)
 

@@ -232,9 +232,19 @@ object Calculator {
         return v
     }
 
-    fun round(v: Double): Double = (v * 1_000_000.0).roundToLong() / 1_000_000.0
+    private const val SAFE_ROUND_LIMIT = 1e12
+
+    fun round(v: Double): Double {
+        // v * 1e6 overflows Long above ~9.2e12; leave large magnitudes unrounded instead of wrapping.
+        if (abs(v) >= SAFE_ROUND_LIMIT) return v
+        return (v * 1_000_000.0).roundToLong() / 1_000_000.0
+    }
 
     fun format(v: Double): String {
+        if (abs(v) >= SAFE_ROUND_LIMIT) {
+            return runCatching { java.math.BigDecimal.valueOf(v).stripTrailingZeros().toPlainString() }
+                .getOrElse { String.format(Locale.US, "%.6g", v) }
+        }
         val rounded = round(v)
         return if (abs(rounded - rounded.roundToLong()) < 1e-9) rounded.roundToLong().toString()
         else String.format(Locale.US, "%.6f", rounded).trimEnd('0').trimEnd('.')

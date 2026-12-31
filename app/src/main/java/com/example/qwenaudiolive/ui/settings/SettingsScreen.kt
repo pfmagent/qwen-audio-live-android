@@ -1,6 +1,7 @@
 package com.example.qwenaudiolive.ui.settings
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
@@ -51,11 +52,12 @@ fun SettingsScreen(graph: AppGraph, live: LiveUiState, onOpenConfig: () -> Unit,
     var confirmClearUsage by remember { mutableStateOf(false) }
     var confirmClearLogs by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
+    var pricingNotice by remember { mutableStateOf<String?>(null) }
     var inputRate by remember { mutableStateOf(config.backendInputRate?.toString() ?: "") }
     var outputRate by remember { mutableStateOf(config.backendOutputRate?.toString() ?: "") }
     val dark = com.example.qwenaudiolive.design.LocalDark.current
 
-    Box(Modifier.fillMaxSize().background(Theme.Surface.grouped).statusBarsPadding()) {
+    Box(Modifier.fillMaxSize().background(Theme.Surface.grouped).statusBarsPadding().imePadding()) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item("top") { TopBar("设置", "外观 · 鉴权 · 日志诊断 · 计费与数据") }
             notice?.let { n ->
@@ -64,7 +66,7 @@ fun SettingsScreen(graph: AppGraph, live: LiveUiState, onOpenConfig: () -> Unit,
                         CardBox(padding = 10.dp) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 T(n, IosFont.caption, Theme.Text.primary, Modifier.weight(1f))
-                                T("知道了", IosFont.caption.copy(fontWeight = FontWeight.SemiBold), Color(0xFF5B7FBF), Modifier.padding(start = 8.dp).clip(RoundedCornerShape(8.dp)).background(Theme.P.muted.value).padding(horizontal = 8.dp, vertical = 3.dp))
+                                T("知道了", IosFont.caption.copy(fontWeight = FontWeight.SemiBold), Color(0xFF5B7FBF), Modifier.padding(start = 8.dp).clip(RoundedCornerShape(8.dp)).background(Theme.P.muted.value).clickable { notice = null }.padding(horizontal = 8.dp, vertical = 3.dp))
                             }
                         }
                     }
@@ -141,13 +143,16 @@ fun SettingsScreen(graph: AppGraph, live: LiveUiState, onOpenConfig: () -> Unit,
                         T("北京：活跃 ¥0.003/秒，待机 ¥0.0015/秒；新加坡：活跃 ¥0.004740/秒，待机 ¥0.002370/秒。免费额度：北京 36,000 秒（90 天，以平台为准）。", IosFont.caption, Theme.Text.secondary, Modifier.padding(top = 3.dp))
                         Spacer(Modifier.height(8.dp))
                         T("Responses 后台 Token 单价（每百万 Token，CNY）", IosFont.footnote.copy(fontWeight = FontWeight.SemiBold), Theme.Text.primary)
-                        val (inRate, outRate, rated) = remember(config.region, config.backendModel, config.useCustomBackendRates, config.backendInputRate, config.backendOutputRate) { Pricing.backendRates(config, config.region) }
+                        val rate = remember(config.region, config.backendModel, config.useCustomBackendRates, config.backendInputRate, config.backendOutputRate) { Pricing.modelRates(config, config.region) }
                         T(
-                            if (rated) "当前生效：${config.backendModel.ifBlank { "未设置" }} → 输入 ¥$inRate / 输出 ¥$outRate${if (config.useCustomBackendRates) "（自定义）" else "（内置预设）"}"
+                            if (rate.rated) "当前模型单价：${config.backendModel.ifBlank { "未设置" }} → 输入 ¥${rate.inputPerM} / 输出 ¥${rate.outputPerM}${if (rate.custom) "（自定义）" else "（内置预设）"}"
                             else "当前后台模型未定价：仅统计 Token 数，费用按 ¥0 估算；可在下方设置自定义单价。",
-                            IosFont.caption, if (rated) Theme.Text.secondary else Color(0xFF8A6100), Modifier.padding(top = 3.dp),
+                            IosFont.caption, if (rate.rated) Theme.Text.secondary else Color(0xFF8A6100), Modifier.padding(top = 3.dp),
                         )
-                        T("内置预设：qwen4-max 北京 ¥10/¥30、新加坡 ¥10.938/¥32.813；qwen3.8-flash ¥0.8/¥2.7。实际价格以控制台为准。", IosFont.caption2, Theme.Text.secondary, Modifier.padding(top = 3.dp))
+                        if (config.delegation != com.example.qwenaudiolive.core.protocol.DelegationMode.RESPONSES) {
+                            T("当前委派模式为「${config.delegation.label}」：后台 Token 单价仅在 Responses 模式下参与计费。", IosFont.caption2, Theme.Text.secondary, Modifier.padding(top = 2.dp))
+                        }
+                        T("内置预设：qwen4-max 北京 ¥10/¥30、新加坡 ¥10.938/¥32.813；qwen3.8-flash 北京 ¥0.8/¥2.7、新加坡 ¥1.094/¥3.427（国际口径）。实际价格以控制台为准。", IosFont.caption2, Theme.Text.secondary, Modifier.padding(top = 3.dp))
                         SettingSwitchRow("使用自定义后台单价", "关闭则使用对应地域内置预设；未知模型默认不计费。", config.useCustomBackendRates, { on -> graph.settings.update { it.copy(useCustomBackendRates = on) } })
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             QTextField(inputRate, { inputRate = it.filter { c -> c.isDigit() || c == '.' } }, placeholder = "输入 元/百万", modifier = Modifier.weight(1f), singleLine = true, keyboardType = KeyboardType.Decimal, enabled = config.useCustomBackendRates)
@@ -157,17 +162,22 @@ fun SettingsScreen(graph: AppGraph, live: LiveUiState, onOpenConfig: () -> Unit,
                             QButton("应用自定义单价", {
                                 val i = inputRate.toDoubleOrNull()
                                 val o = outputRate.toDoubleOrNull()
-                                if (i == null || o == null || i < 0 || o < 0) notice = "请输入非负数字"
-                                else {
+                                if (i == null || o == null || i < 0 || o < 0) {
+                                    notice = "请输入非负数字"
+                                    pricingNotice = "请输入非负数字"
+                                } else {
                                     graph.settings.update { it.copy(backendInputRate = i, backendOutputRate = o, useCustomBackendRates = true) }
                                     notice = "已应用自定义后台单价：¥$i / ¥$o 每百万 Token"
+                                    pricingNotice = notice
                                 }
                             }, compact = true, enabled = config.useCustomBackendRates)
                             QButton("恢复内置预设", {
                                 graph.settings.update { it.copy(useCustomBackendRates = false) }
                                 notice = "已恢复内置预设单价"
+                                pricingNotice = notice
                             }, compact = true, primary = false)
                         }
+                        pricingNotice?.let { T(it, IosFont.caption, Theme.Text.secondary, Modifier.padding(top = 6.dp)) }
                     }
                 }
             }

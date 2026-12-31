@@ -22,6 +22,7 @@ import com.example.qwenaudiolive.core.protocol.TransportKind
 import com.example.qwenaudiolive.core.protocol.Voices
 import com.example.qwenaudiolive.core.session.LivePhase
 import com.example.qwenaudiolive.core.session.LiveUiState
+import com.example.qwenaudiolive.core.session.Speaker
 import com.example.qwenaudiolive.core.tools.DeviceInfo
 import com.example.qwenaudiolive.core.tools.ToolContext
 import com.example.qwenaudiolive.core.transport.WebRtcMedia
@@ -134,6 +135,41 @@ class AppFlowTest {
         composeRule.onNodeWithContentDescription("结束会话").performClick()
         waitText("会话已结束")
     }
+
+    @Test fun demoMultiTurnBubblesStaySeparateAndMuteWorks() {
+        val graph = QwenLiveApp.graph
+        graph.settings.update {
+            Presets.all.first { it.key == "responses" }.apply(AppConfig(transport = TransportKind.DEMO))
+        }
+        composeRule.activityRule.scenario.recreate()
+        waitText("开始对话")
+        composeRule.onNodeWithText("开始对话").performClick()
+        waitText("通话中")
+        waitText("算一下 128×37 再打九折")
+        composeRule.onNodeWithText("算一下 128×37 再打九折").performClick()
+        waitText("后台函数 · calculate")
+        waitText("已完成", timeoutMs = 12_000)
+        waitText("你好，介绍一下你自己")
+        composeRule.onNodeWithText("你好，介绍一下你自己").performScrollTo().performClick()
+        // Transcript items may be scrolled out of the LazyColumn viewport, so assert on the session state:
+        // two user turns + two assistant turns must stay four separate, correctly ordered segments.
+        composeRule.waitUntil(8_000) { graph.live.state.value.segments.size == 4 }
+        val segs = graph.live.state.value.segments
+        assertEquals(Speaker.USER, segs[0].speaker)
+        assertEquals(Speaker.ASSISTANT, segs[1].speaker)
+        assertTrue(segs[1].text.contains("4262.4"))
+        assertEquals(Speaker.USER, segs[2].speaker)
+        assertTrue(segs[2].text.contains("介绍一下"))
+        assertEquals(Speaker.ASSISTANT, segs[3].speaker)
+        assertTrue(segs[3].text.contains("离线演示"))
+        // Offline demo now supports simulated mute/unmute receipts.
+        composeRule.onNodeWithContentDescription("静音").performClick()
+        composeRule.waitUntil(6_000) { graph.live.state.value.muted }
+        composeRule.onNodeWithContentDescription("恢复麦克风").performClick()
+        composeRule.waitUntil(6_000) { !graph.live.state.value.muted }
+        composeRule.onNodeWithContentDescription("结束会话").performClick()
+        waitText("会话已结束")
+    }
 }
 
 @RunWith(AndroidJUnit4::class)
@@ -201,6 +237,24 @@ class ScreenRenderTest {
         composeRule.onNodeWithText("日志与诊断").assertIsDisplayed()
         composeRule.onNodeWithText("trace=abcd1234").assertIsDisplayed()
         composeRule.onNodeWithText("这是一条中文诊断日志（测试）").performClick()
+        composeRule.waitUntil(5_000) { composeRule.onAllNodesWithText("复制此条（脱敏）").fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithText("复制此条（脱敏）").assertIsDisplayed()
+        Diag.clear()
+    }
+
+    @Test fun logScreenHandlesSameEventDuplicatesWithUniqueSeqKeys() {
+        val graph = QwenLiveApp.graph
+        Diag.info("test", "test.dup", "重复键测试日志", trace = "dup12345")
+        Diag.info("test", "test.dup", "重复键测试日志", trace = "dup12345")
+        composeRule.setContent {
+            QwenTheme(dark = false) {
+                LogScreen(graph, initialTrace = "dup12345", onClose = {})
+            }
+        }
+        composeRule.waitUntil(8_000) {
+            composeRule.onAllNodesWithText("重复键测试日志").fetchSemanticsNodes().size >= 2
+        }
+        composeRule.onAllNodesWithText("重复键测试日志")[0].performClick()
         composeRule.waitUntil(5_000) { composeRule.onAllNodesWithText("复制此条（脱敏）").fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithText("复制此条（脱敏）").assertIsDisplayed()
         Diag.clear()

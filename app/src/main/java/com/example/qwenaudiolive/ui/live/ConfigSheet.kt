@@ -55,10 +55,16 @@ fun ConfigSheet(graph: AppGraph, state: LiveUiState, onDismiss: () -> Unit) {
     var showKey by remember { mutableStateOf(false) }
     var showAdvanced by remember { mutableStateOf(false) }
     var showSchemas by remember { mutableStateOf(false) }
+    var keyNotice by remember { mutableStateOf<String?>(null) }
+    var voiceNotice by remember { mutableStateOf<String?>(null) }
+    var stunDraft by remember { mutableStateOf(config.stunServers.joinToString("\n")) }
 
     fun saveKey() {
         val v = keyDraft.trim()
-        if (v != savedKey) settings.setKey(v, remember)
+        if (v != savedKey) {
+            val ok = settings.setKey(v, remember)
+            keyNotice = if (ok) null else "未能加密保存到本机：Key 仅在本次运行生效，请检查系统密钥环后重试。"
+        }
     }
     fun update(transform: (AppConfig) -> AppConfig) {
         settings.update(transform)
@@ -81,7 +87,7 @@ fun ConfigSheet(graph: AppGraph, state: LiveUiState, onDismiss: () -> Unit) {
             if (active) {
                 item("active_note") {
                     CardBox(color = Color(0xFFFFF4D6), edge = Color(0xFFF0D9A8), padding = 10.dp) {
-                        T("会话进行中：除音色外的修改会在下次连接生效；修改音色会立即发送最小 session.update。", IosFont.caption, Color(0xFF6B4B00))
+                        T("会话进行中：除音色外的修改会在下次连接生效；真实会话切换音色会保存为下次连接使用（离线演示可即时切换）。", IosFont.caption, Color(0xFF6B4B00))
                     }
                 }
             }
@@ -100,8 +106,14 @@ fun ConfigSheet(graph: AppGraph, state: LiveUiState, onDismiss: () -> Unit) {
                 CardBox {
                     T("地域与接入点", IosFont.footnote.copy(fontWeight = FontWeight.SemiBold), Theme.Text.primary)
                     Spacer(Modifier.height(6.dp))
-                    ChoiceChips(Region.entries.map { it.key to it.label }, config.region.key, { k -> update { it.copy(region = Region.of(k)) } })
-                    T("wss://${config.region.host}/api-ws/v1/live?model=qwen-audio-4-live", IosFont.caption2.copy(fontFamily = com.example.qwenaudiolive.design.Mono), Theme.Text.secondary, Modifier.padding(top = 6.dp))
+                    ChoiceChips(Region.entries.map { it.key to it.label }, config.region.key, { k -> update { it.copy(region = Region.of(k), endpointOverride = "") } })
+                    val shownWs = remember(config.region, config.endpointOverride) {
+                        runCatching { Endpoints.liveWsUrl(config) }.getOrElse { config.endpointOverride.ifBlank { "wss://${config.region.host}/api-ws/v1/live?model=${Endpoints.LIVE_SERVICE_MODEL}" } }
+                    }
+                    T(shownWs, IosFont.caption2.copy(fontFamily = com.example.qwenaudiolive.design.Mono), Theme.Text.secondary, Modifier.padding(top = 6.dp))
+                    if (config.endpointOverride.isNotBlank()) {
+                        T("当前使用自定义 WSS 地址（覆盖地域默认地址）；切换地域会清空自定义地址。", IosFont.caption2, Color(0xFF8A6100), Modifier.padding(top = 3.dp))
+                    }
                     Spacer(Modifier.height(12.dp))
                     T("传输", IosFont.footnote.copy(fontWeight = FontWeight.SemiBold), Theme.Text.primary)
                     Spacer(Modifier.height(6.dp))
@@ -136,7 +148,11 @@ fun ConfigSheet(graph: AppGraph, state: LiveUiState, onDismiss: () -> Unit) {
                         Spacer(Modifier.weight(1f))
                         Pill(if (savedKey.isNotBlank()) "已配置" else "未配置", if (savedKey.isNotBlank()) Color(0xFF3F8F72) else Color(0xFFAE7D53))
                     }
-                    SettingSwitchRow("加密保存到本机", "关闭则仅本次使用；开启使用 AndroidKeyStore AES-GCM", remember, { r -> settings.setKey(keyDraft.ifBlank { savedKey }, r) })
+                    SettingSwitchRow("加密保存到本机", "关闭则仅本次使用；开启使用 AndroidKeyStore AES-GCM", remember, { r ->
+                        val ok = settings.setKey(keyDraft.ifBlank { savedKey }, r)
+                        keyNotice = if (ok) null else "未能加密保存到本机：Key 仅在本次运行生效，请检查系统密钥环后重试。"
+                    })
+                    keyNotice?.let { T(it, IosFont.caption, Color(0xFF8A2E28), Modifier.padding(top = 4.dp)) }
                     T("示例应用直接使用用户输入的 Key；正式产品应放在服务端代理或临时 Key 之后，不要把长期 Key 打进 APK。", IosFont.caption, Theme.Text.secondary, Modifier.padding(top = 2.dp))
                 }
             }
@@ -159,7 +175,13 @@ fun ConfigSheet(graph: AppGraph, state: LiveUiState, onDismiss: () -> Unit) {
                     for (v in Voices.all) voiceOptions.add(v.id to "${v.name} · ${v.style.take(8)}")
                     for (v in cloned.filter { it.status == VoiceStatus.OK }) voiceOptions.add(v.id to "克隆 ${v.prefix}（${v.region.label}）")
                     ChoiceChips(voiceOptions, current, { id ->
-                        if (state.active) graph.live.switchVoice(id) else update { it.copy(voice = id) }
+                        if (state.active) {
+                            val hot = graph.live.switchVoice(id)
+                            voiceNotice = if (hot) "正在切换音色到 ${Voices.display(id)}，等待服务端确认…" else "当前会话保持 ${Voices.display(state.voice)}；已为下次连接保存 ${Voices.display(id)}，结束会话后重连生效。"
+                        } else {
+                            update { it.copy(voice = id) }
+                            voiceNotice = null
+                        }
                     })
                     val selected = Voices.byId[current]
                     T(
@@ -170,6 +192,7 @@ fun ConfigSheet(graph: AppGraph, state: LiveUiState, onDismiss: () -> Unit) {
                         },
                         IosFont.caption, Theme.Text.secondary, Modifier.padding(top = 6.dp),
                     )
+                    voiceNotice?.let { T(it, IosFont.caption, Color(0xFF8A6100), Modifier.padding(top = 3.dp)) }
                     if (config.voice.startsWith("qwen-audio-4-live-") || cloned.any { it.id == config.voice }) {
                         val rec = cloned.firstOrNull { it.id == config.voice }
                         if (rec != null && rec.region != config.region) T("该克隆音色创建于 ${rec.region.label}，当前地域为 ${config.region.label}；请切换地域或在同地域重连。", IosFont.caption, Color(0xFF8A6100), Modifier.padding(top = 4.dp))
@@ -356,9 +379,13 @@ fun ConfigSheet(graph: AppGraph, state: LiveUiState, onDismiss: () -> Unit) {
                         T("必须是 wss://；未填写时使用地域默认地址。", IosFont.caption, Theme.Text.secondary, Modifier.padding(top = 3.dp))
                         if (config.transport == TransportKind.WEBRTC) {
                             Spacer(Modifier.height(10.dp))
-                            T("STUN/TURN 服务器（逗号或换行分隔）", IosFont.footnote.copy(fontWeight = FontWeight.SemiBold), Theme.Text.primary)
-                            QTextField(config.stunServers.joinToString("\n"), { v -> update { it.copy(stunServers = v.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }) } }, singleLine = false, minLines = 2, placeholder = "stun:stun.miwifi.com:3478", mono = true)
-                            T("文档示例默认空 ICE 列表；运营商 NAT 下可能失败，可填 stun:stun.miwifi.com:3478 或 stun:stun.cloudflare.com:3478。", IosFont.caption, Theme.Text.secondary, Modifier.padding(top = 3.dp))
+                            T("STUN 服务器（逗号或换行分隔）", IosFont.footnote.copy(fontWeight = FontWeight.SemiBold), Theme.Text.primary)
+                            QTextField(stunDraft, { v ->
+                                // Keep the raw draft so commas/newlines survive while typing; persist parsed list.
+                                stunDraft = v
+                                update { it.copy(stunServers = v.split(',', '\n').map { s -> s.trim() }.filter { s -> s.isNotEmpty() }) }
+                            }, singleLine = false, minLines = 2, placeholder = "stun:stun.miwifi.com:3478", mono = true)
+                            T("文档示例默认空 ICE 列表；运营商 NAT 下可能失败，可填 stun:stun.miwifi.com:3478 或 stun:stun.cloudflare.com:3478（当前仅支持 stun:，暂不支持 TURN 认证）。", IosFont.caption, Theme.Text.secondary, Modifier.padding(top = 3.dp))
                         }
                         if (config.transport == TransportKind.AOQ) {
                             Spacer(Modifier.height(10.dp))

@@ -60,6 +60,8 @@ object AoqMapping {
         Redactor.addSecret(c.sid)
         if (c.certFingerprint.length >= 12) Redactor.addSecret(c.certFingerprint)
         if (c.workspaceIdHash.length >= 12) Redactor.addSecret(c.workspaceIdHash)
+        // Relay hostnames/IPs can appear in SDK error text; scrub them as well.
+        c.relayEndpoints.forEach { ep -> if (ep.endpoint.length >= 6) Redactor.addSecret(ep.endpoint) }
     }
 
     fun publicSummary(c: AoqCredentials): JsonValue = c.summary()

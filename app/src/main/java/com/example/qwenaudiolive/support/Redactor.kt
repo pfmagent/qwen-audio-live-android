@@ -21,14 +21,27 @@ object Redactor {
         if (v.length >= 6) secrets.add(v)
     }
 
-    fun clearSecrets() = secrets.clear()
-
-    fun registerKey(key: String?) {
+    fun clearSecrets() {
+        keyEntry = null
         secrets.clear()
+    }
+
+    @Volatile private var keyEntry: String? = null
+
+    @Synchronized
+    fun registerKey(key: String?) {
+        // Replace only the previous API key; never wipe AOQ/other temporarily registered secrets.
+        keyEntry?.let { old ->
+            secrets.remove(old)
+            secrets.remove("Bearer $old")
+        }
         val v = key?.trim().orEmpty()
         if (v.length >= 6) {
+            keyEntry = v
             secrets.add(v)
             secrets.add("Bearer $v")
+        } else {
+            keyEntry = null
         }
     }
 
@@ -63,9 +76,9 @@ object Redactor {
         if (raw == null) return JsonValue.Null
         val clean = redactText(raw)
         return if (recordText) {
-            JsonValue.of("text" to clip(clean, max), "chars" to raw.length)
+            JsonValue.of("_summary" to true, "text" to clip(clean, max), "chars" to raw.length)
         } else {
-            JsonValue.of("chars" to raw.length, "sha256_8" to hashPrefix(raw), "text" to "<未记录文本>")
+            JsonValue.of("_summary" to true, "chars" to raw.length, "sha256_8" to hashPrefix(raw), "text" to "<未记录文本>")
         }
     }
 
@@ -116,6 +129,8 @@ object Redactor {
                 k == "audio" -> summarizeBase64(v.string)
                 k == "delta" && isAudioDelta(event) -> summarizeBase64(v.string)
                 k == "delta" -> summarizeText(v.string, recordText, 200)
+                k == "instructions" -> summarizeText(v.string, recordText, 1000)
+                k == "summary" -> summarizeText(v.string, recordText, 500)
                 k == "sdp" -> sdpSummary(v.string.orEmpty())
                 k == "transport" -> redactTransport(v)
                 k == "aoq" -> redactAoq(v)
@@ -163,16 +178,17 @@ object Redactor {
     }
 
     private fun redactContent(v: JsonValue, recordText: Boolean): JsonValue {
+        v.string?.let { return summarizeText(it, recordText, 500) }
         val list = v.array ?: return redactValue(v, recordText)
         return JsonValue.Arr(list.map { part ->
             val obj = part.obj
-            if (obj != null && obj["type"]?.string == "input_text") {
-                JsonValue.Obj(obj.mapValues { (k, x) ->
-                    if (k == "text") summarizeText(x.string, recordText, 500) else redactValue(x, recordText)
+            when {
+                part.string != null -> summarizeText(part.string, recordText, 500)
+                obj != null -> JsonValue.Obj(obj.mapValues { (k, x) ->
+                    if (k == "text" && x.string != null) summarizeText(x.string, recordText, 500) else redactValue(x, recordText)
                 })
-            } else if (part.string != null) {
-                summarizeText(part.string, recordText, 500)
-            } else redactValue(part, recordText)
+                else -> redactValue(part, recordText)
+            }
         })
     }
 
@@ -194,8 +210,8 @@ object Redactor {
 
     private val sensitiveKeys = setOf(
         "authorization", "api_key", "apikey", "api-key", "x-api-key", "access_token", "refresh_token",
-        "token", "password", "secret", "aoqTokenForClient", "clientRelayCertFingerprint",
-        "clientRelayEndpoints", "workspaceIdHash", "certFingerprint", "cert_fingerprint",
+        "token", "password", "secret", "aoqtokenforclient", "clientrelaycertfingerprint",
+        "clientrelayendpoints", "workspaceidhash", "certfingerprint", "cert_fingerprint",
     )
 
     /** Generic recursive redaction for arbitrary nested structures (config, error details, etc.). */
@@ -203,17 +219,30 @@ object Redactor {
         is JsonValue.Null, is JsonValue.Bool, is JsonValue.Num -> value
         is JsonValue.Str -> JsonValue.Str(redactText(value.value, if (recordText) 4000 else 400))
         is JsonValue.Arr -> JsonValue.Arr(value.value.map { redactValue(it, recordText) })
-        is JsonValue.Obj -> JsonValue.Obj(value.value.mapValues { (k, v) ->
-            when {
-                k.lowercase() in sensitiveKeys -> JsonValue.Str(PLACEHOLDER)
-                k == "aoq" -> redactAoq(v)
-                k == "sdp" -> sdpSummary(v.string.orEmpty())
-                k == "audio" -> summarizeBase64(v.string)
-                (k == "arguments" || k == "output") && v.string != null -> summarizeText(v.string, recordText, 500)
-                k == "text" && v.string != null -> summarizeText(v.string, recordText, 500)
-                else -> redactValue(v, recordText)
-            }
-        })
+        is JsonValue.Obj -> {
+            if (value.value["_summary"]?.bool == true) {
+                // Already summarized: re-scrub text only, never nest a second summary layer.
+                JsonValue.Obj(value.value.mapValues { (k, v) ->
+                    if (k == "text" && v is JsonValue.Str) JsonValue.Str(redactText(v.value, 500)) else v
+                })
+            } else JsonValue.Obj(value.value.mapValues { (k, v) ->
+                when {
+                    k.lowercase() in sensitiveKeys -> JsonValue.Str(PLACEHOLDER)
+                    k == "aoq" -> redactAoq(v)
+                    k == "sdp" -> sdpSummary(v.string.orEmpty())
+                    k == "audio" -> summarizeBase64(v.string)
+                    k == "instructions" && v.string != null -> summarizeText(v.string, recordText, 1000)
+                    k == "delta" && v.string != null -> summarizeText(v.string, recordText, 500)
+                    k == "summary" && v.string != null -> summarizeText(v.string, recordText, 500)
+                    k == "preview" && v.string != null -> summarizeText(v.string, recordText, 500)
+                    k == "excerpt" && v.string != null -> summarizeText(v.string, recordText, 500)
+                    k == "content" && v.obj == null -> redactContent(v, recordText)
+                    (k == "arguments" || k == "output") && v.string != null -> summarizeText(v.string, recordText, 500)
+                    k == "text" && v.string != null -> summarizeText(v.string, recordText, 500)
+                    else -> redactValue(v, recordText)
+                }
+            })
+        }
     }
 
     /** Redacted payload safe to place in `data.raw`; clipped so one event cannot flood the log. */
@@ -238,7 +267,7 @@ object Redactor {
             val k = pair.substringBefore("=")
             if (k.lowercase() in sensitiveKeys) "$k=$PLACEHOLDER" else pair
         }?.let { "?$it" }.orEmpty()
-        "${u.scheme ?: "wss"}://$host$port$path$query"
+        redactText("${u.scheme ?: "wss"}://$host$port$path$query", 400)
     } catch (_: Throwable) {
         redactText(raw, 200)
     }

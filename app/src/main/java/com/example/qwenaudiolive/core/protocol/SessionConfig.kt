@@ -21,7 +21,8 @@ enum class Region(
     val builtInBackendRates: Map<String, Pair<Double, Double>>
         get() = when (this) {
             BEIJING -> mapOf("qwen4-max" to (10.0 to 30.0), "qwen3.8-flash" to (0.8 to 2.7))
-            SINGAPORE -> mapOf("qwen4-max" to (10.938 to 32.813), "qwen3.8-flash" to (0.8 to 2.7))
+            // 新加坡采用文档“国际”部署口径，与 4-live/qwen4-max 的取价口径一致。
+            SINGAPORE -> mapOf("qwen4-max" to (10.938 to 32.813), "qwen3.8-flash" to (1.094 to 3.427))
         }
 
     companion object {
@@ -199,7 +200,6 @@ object Presets {
                 backendTools = emptySet(),
                 backendPromptMode = PromptMode.DEFAULT,
                 backendInstructions = "",
-                standbyEnabled = false,
                 modelVariant = "beta",
                 voice = Voices.DEFAULT,
             )
@@ -224,7 +224,6 @@ object Presets {
                 backendTools = emptySet(),
                 backendPromptMode = PromptMode.DEFAULT,
                 backendInstructions = "",
-                backendModel = "",
             )
         },
         Preset("responses", "计算器 Responses", "qwen4-max 后台 + 库存/计算工具") { base ->
@@ -291,6 +290,7 @@ object Endpoints {
         require(uri.scheme == "wss") { "自定义服务地址必须使用 wss://" }
         require(!uri.host.isNullOrBlank()) { "自定义服务地址缺少主机名" }
         require(uri.userInfo.isNullOrBlank()) { "自定义服务地址不能内嵌用户名或密码" }
+        require(uri.port in -1..65535) { "自定义服务地址端口需在 1–65535 之间" }
         val pairs = LinkedHashMap<String, String>()
         (uri.rawQuery ?: "").split("&").filter { it.isNotBlank() }.forEach { part ->
             val k = part.substringBefore("=").trim()
@@ -316,6 +316,7 @@ object Endpoints {
                 u.scheme != "wss" -> "自定义地址必须为 wss://"
                 u.host.isNullOrBlank() -> "自定义地址缺少主机名"
                 !u.userInfo.isNullOrBlank() -> "自定义地址不能包含用户名/密码"
+                u.port !in -1..65535 -> "自定义地址端口需在 1–65535 之间"
                 else -> null
             }
         } catch (_: Throwable) {
@@ -367,8 +368,8 @@ object SessionUpdateBuilder {
             errors.add("AOQ 原生库仅支持 armeabi-v7a/arm64-v8a，$abis 不可用；请改用真机或 WebSocket")
         }
         config.stunServers.filter { it.isNotBlank() }.forEach { s ->
-            if (!s.startsWith("stun:") && !s.startsWith("stun://") && !s.startsWith("turn:") && !s.startsWith("turns:")) {
-                errors.add("ICE 服务器格式无效：$s（应以 stun: 或 turn: 开头）")
+            if (!s.startsWith("stun:") && !s.startsWith("stun://")) {
+                errors.add("ICE 服务器格式无效：$s（当前仅支持 stun: 地址）")
             }
         }
         if (config.delegation == DelegationMode.NONE && config.promptMode == PromptMode.DEFAULT) {

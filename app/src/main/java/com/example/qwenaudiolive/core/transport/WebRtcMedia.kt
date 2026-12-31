@@ -104,8 +104,18 @@ class WebRtcMedia(
     private var dataOpen = false
     private val candidateTypes = LinkedHashMap<String, Int>()
     private var mediaTimeout: Job? = null
+    private var disconnectTimeout: Job? = null
+    private val failureNotified = AtomicBoolean(false)
     private var note = "WebRTC 尚未连接"
     private var lastStats = AudioStats(note = note)
+
+    /** Report a media failure at most once, whether it happens before or after ready. */
+    private fun reportFailure(message: String) {
+        if (closed.get()) return
+        if (!failureNotified.compareAndSet(false, true)) return
+        Diag.error("rtc", "rtc.failed", message, trace = trace, conn = conn)
+        errorCallback?.invoke(message)
+    }
 
     override suspend fun prepare(config: AppConfig): JsonValue? {
         val servers = config.stunServers.map { it.trim() }.filter { it.isNotEmpty() }.map { url ->
@@ -156,8 +166,10 @@ class WebRtcMedia(
             }
         }
         if (gathered == null) {
-            Diag.warn("rtc", "rtc.ice_timeout", "ICE gathering 15 秒未完成，尝试使用当前本地 SDP", trace = trace, conn = conn, data = JsonValue.of("candidates" to JsonValue.wrap(candidateTypes)))
+            Diag.error("rtc", "rtc.ice_timeout", "ICE gathering 15 秒未完成，终止协商", trace = trace, conn = conn, data = JsonValue.of("candidates" to JsonValue.wrap(candidateTypes)))
+            throw IllegalStateException("ICE 候选收集超时（15 秒）；请检查网络或配置 STUN 服务器")
         }
+        if (closed.get()) throw IllegalStateException("媒体已关闭，取消生成 Offer")
         val sdpRaw = peer.localDescription?.description ?: throw IllegalStateException("PeerConnection 没有本地 Offer SDP")
         val sdp = normalizeSdp(sdpRaw)
         val hasAudio = sdp.contains("m=audio")
@@ -192,7 +204,7 @@ class WebRtcMedia(
             delay(60_000)
             if (!readyFired.get() && !closed.get()) {
                 Diag.error("rtc", "rtc.media_timeout", "WebRTC 媒体在 60 秒内未就绪", trace = trace, conn = conn, data = JsonValue.of("connected" to connected, "data_open" to dataOpen))
-                onError("WebRTC 媒体连接超时（60 秒）：请检查 NAT/STUN 或网络是否允许 UDP 媒体。")
+                reportFailure("WebRTC 媒体连接超时（60 秒）：请检查 NAT/STUN 或网络是否允许 UDP 媒体。")
             }
         }
         scope.launch {
@@ -226,6 +238,13 @@ class WebRtcMedia(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         mediaTimeout?.cancel()
+        disconnectTimeout?.cancel(); disconnectTimeout = null
+        // Wake a suspended prepare() so it cannot keep the controller coroutine alive for 15 s.
+        synchronized(gatherLock) {
+            gatherDone = true
+            gatherWaiter?.let { if (it.isActive) it.resume(Unit) }
+            gatherWaiter = null
+        }
         scope.cancel()
         val peer = pc
         val track = localTrack
@@ -332,6 +351,7 @@ class WebRtcMedia(
         override fun onSignalingChange(newState: PeerConnection.SignalingState?) {}
         override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
             Diag.debug("rtc", "rtc.ice_state", "ICE 状态：$newState", trace = trace, conn = conn)
+            if (newState == PeerConnection.IceConnectionState.FAILED) reportFailure("ICE 连接失败：请检查网络/NAT，或配置 STUN 服务器后重连。")
         }
         override fun onIceConnectionReceivingChange(receiving: Boolean) {}
         override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState?) {
@@ -363,10 +383,26 @@ class WebRtcMedia(
             connected = state == PeerConnection.PeerConnectionState.CONNECTED
             Diag.info("rtc", "rtc.connection", "PeerConnection 状态：${state.name}", trace = trace, conn = conn, data = JsonValue.of("answer_applied" to answerApplied, "data_open" to dataOpen))
             when (state) {
-                PeerConnection.PeerConnectionState.CONNECTED -> maybeReady()
-                PeerConnection.PeerConnectionState.FAILED -> if (!closed.get() && !readyFired.get()) {
-                    errorCallback?.invoke("WebRTC 连接失败（可能是 NAT/防火墙阻止 UDP 媒体；可尝试配置 STUN/TURN）")
+                PeerConnection.PeerConnectionState.CONNECTED -> {
+                    disconnectTimeout?.cancel(); disconnectTimeout = null
+                    maybeReady()
                 }
+                PeerConnection.PeerConnectionState.DISCONNECTED -> if (readyFired.get() && !closed.get()) {
+                    // Give the OS a short window to recover (e.g. Wi-Fi/cellular handover) before failing.
+                    runCatching { pc?.restartIce() }
+                    if (disconnectTimeout == null) {
+                        disconnectTimeout = scope.launch {
+                            delay(10_000)
+                            if (!closed.get() && pc?.connectionState() != PeerConnection.PeerConnectionState.CONNECTED) {
+                                reportFailure("WebRTC 媒体连接中断超过 10 秒，会话已结束。")
+                            }
+                        }
+                    }
+                }
+                PeerConnection.PeerConnectionState.FAILED ->
+                    reportFailure("WebRTC 连接失败（可能是 NAT/防火墙阻止 UDP 媒体；可尝试配置 STUN）")
+                PeerConnection.PeerConnectionState.CLOSED ->
+                    if (!closed.get()) reportFailure("WebRTC 媒体连接已关闭")
                 else -> Unit
             }
         }
